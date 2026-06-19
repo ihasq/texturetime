@@ -80,3 +80,7 @@ Safety proof checklist before `create_texture_from_hal`:
 
 `WrappedForWgpu` is not `Ready`. Phase 12 still lacks the GL write target and
 the per-frame GPU synchronization needed for a usable cross-API shared texture.
+
+Phase 13 GL write target planning is described in [apple-gl.md](apple-gl.md).
+That phase adds recipe and preflight only; it does not create GL objects or
+per-frame synchronization.

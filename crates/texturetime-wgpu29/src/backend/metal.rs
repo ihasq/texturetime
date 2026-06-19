@@ -522,6 +522,56 @@ struct AppleWgpuWrapState {
     initialization: ResourceInitialization,
 }
 
+/// Backend-private inspection snapshot for planning Apple GL write target
+/// creation.
+///
+/// This contains no IOSurface, Metal, GL, or wgpu handles.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AppleWgpuTextureInspection {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: TextureTimeFormat,
+    pub(crate) lifecycle: ResourceLifecycle,
+    pub(crate) ownership: ResourceOwnership,
+    pub(crate) initialization: ResourceInitialization,
+}
+
+impl AppleWgpuTextureInspection {
+    #[allow(dead_code)]
+    pub(crate) const fn new(
+        width: u32,
+        height: u32,
+        format: TextureTimeFormat,
+        lifecycle: ResourceLifecycle,
+        ownership: ResourceOwnership,
+        initialization: ResourceInitialization,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            format,
+            lifecycle,
+            ownership,
+            initialization,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl AppleWgpuTextureAllocation {
+    pub(crate) fn gl_write_target_inspection(&self) -> AppleWgpuTextureInspection {
+        AppleWgpuTextureInspection {
+            width: self.descriptor.size.width,
+            height: self.descriptor.size.height,
+            format: map_apple_pixel_format_to_texturetime(self.metal.descriptor.pixel_format),
+            lifecycle: self.lifecycle,
+            ownership: self.ownership,
+            initialization: self.initialization,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MetalDriver {
     _planned: PlannedMetalIoSurface,
@@ -806,6 +856,14 @@ fn map_apple_pixel_format_to_wgpu(format: AppleMetalPixelFormat) -> wgpu::Textur
     match format {
         AppleMetalPixelFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
         AppleMetalPixelFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+    }
+}
+
+#[allow(dead_code)]
+fn map_apple_pixel_format_to_texturetime(format: AppleMetalPixelFormat) -> TextureTimeFormat {
+    match format {
+        AppleMetalPixelFormat::Rgba8Unorm => TextureTimeFormat::Rgba8Unorm,
+        AppleMetalPixelFormat::Bgra8Unorm => TextureTimeFormat::Bgra8Unorm,
     }
 }
 
@@ -2347,6 +2405,7 @@ mod tests {
         for relative in [
             "src/lib.rs",
             "src/backend/mod.rs",
+            "src/backend/apple_gl.rs",
             "src/backend/metal.rs",
             "src/backend/vulkan.rs",
             "src/backend/dx12.rs",

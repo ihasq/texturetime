@@ -131,3 +131,14 @@ validation, resource initialization, and lifetime ownership checks.
 WrappedForWgpu is not equivalent to Ready.
 The resource is not a usable cross-API shared texture until GL wrapping and GPU
 synchronization are implemented.
+
+## Apple GL write target invariant
+
+A GL write target must refer to the same IOSurface-backed storage as the
+private wgpu texture wrapper.
+A current GL context token is required before any GL object may be created.
+A planned GL write target recipe is not a GL resource and does not prove GPU
+synchronization.
+
+No arbitrary GLuint may be accepted as proof of IOSurface backing, ownership, or
+synchronization.

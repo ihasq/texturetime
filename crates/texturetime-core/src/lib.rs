@@ -287,6 +287,79 @@ impl WgpuWrapReadinessReport {
     }
 }
 
+/// Whether a backend-private resource is ready for future GL write target
+/// creation.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlWriteTargetReadiness {
+    /// All preflight requirements for GL target creation have been satisfied.
+    Ready,
+    /// One or more preflight requirements are not yet satisfied.
+    NotReady,
+}
+
+/// Backend-neutral report for future GL write target creation preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlWriteTargetReadinessReport {
+    /// Overall readiness after evaluating all preflight inputs.
+    pub readiness: GlWriteTargetReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Platform being evaluated.
+    pub platform: PlatformKind,
+    /// Current resource lifecycle.
+    pub lifecycle: ResourceLifecycle,
+    /// Current resource ownership.
+    pub ownership: ResourceOwnership,
+    /// Current resource contents initialization state.
+    pub initialization: ResourceInitialization,
+    /// Current CPU-side access state.
+    pub access_state: AccessState,
+    /// Whether the GL target recipe matches the backend-native descriptor.
+    pub descriptor_matches: bool,
+    /// Whether current-context evidence was supplied.
+    pub gl_context_current: bool,
+    /// Whether a backend GL binding path has been planned.
+    pub binding_path_planned: bool,
+    /// Whether a backend synchronization path has been planned.
+    pub synchronization_planned: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl GlWriteTargetReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: GlWriteTargetReadiness,
+        backend: BackendKind,
+        platform: PlatformKind,
+        lifecycle: ResourceLifecycle,
+        ownership: ResourceOwnership,
+        initialization: ResourceInitialization,
+        access_state: AccessState,
+        descriptor_matches: bool,
+        gl_context_current: bool,
+        binding_path_planned: bool,
+        synchronization_planned: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            platform,
+            lifecycle,
+            ownership,
+            initialization,
+            access_state,
+            descriptor_matches,
+            gl_context_current,
+            binding_path_planned,
+            synchronization_planned,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// CPU-side access state for GL writes and wgpu reads.
 ///
 /// This models API access ordering only. It is not GPU synchronization.
@@ -751,6 +824,19 @@ pub enum TextureTimeError {
         backend: BackendKind,
         reason: &'static str,
     },
+    /// Future GL write target wrapping preflight failed before GL object creation.
+    GlWrapPreflightFailed {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// The caller did not provide current GL context evidence.
+    GlContextUnavailable { reason: &'static str },
+    /// GL/native interop path is not available for the backend/platform pair.
+    GlInteropUnavailable {
+        backend: BackendKind,
+        platform: PlatformKind,
+        reason: &'static str,
+    },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -872,6 +958,25 @@ impl fmt::Display for TextureTimeError {
                     "wgpu wrap preflight failed for backend {backend:?}: {reason}"
                 )
             }
+            Self::GlWrapPreflightFailed { backend, reason } => {
+                write!(
+                    f,
+                    "GL wrap preflight failed for backend {backend:?}: {reason}"
+                )
+            }
+            Self::GlContextUnavailable { reason } => {
+                write!(f, "GL context unavailable: {reason}")
+            }
+            Self::GlInteropUnavailable {
+                backend,
+                platform,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "GL interop unavailable for backend {backend:?} on platform {platform:?}: {reason}"
+                )
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -969,6 +1074,26 @@ mod tests {
         );
 
         assert_eq!(report.readiness, WgpuWrapReadiness::NotReady);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn gl_write_target_readiness_report_does_not_enable_cpu_fallback() {
+        let report = GlWriteTargetReadinessReport::new(
+            GlWriteTargetReadiness::NotReady,
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            ResourceLifecycle::WrappedForWgpu,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+            AccessState::Idle,
+            true,
+            false,
+            true,
+            true,
+        );
+
+        assert_eq!(report.readiness, GlWriteTargetReadiness::NotReady);
         assert!(!report.supports_cpu_fallback);
     }
 
@@ -1348,6 +1473,27 @@ mod tests {
         assert!(uninitialized.to_string().contains("uninitialized"));
         assert!(mismatch.to_string().contains("format mismatch"));
         assert!(identity.to_string().contains("unconfirmed"));
+    }
+
+    #[test]
+    fn gl_wrap_preflight_errors_display_backend_neutral_context() {
+        let preflight = TextureTimeError::GlWrapPreflightFailed {
+            backend: BackendKind::Metal,
+            reason: "GL target recipe is not ready",
+        };
+        let context = TextureTimeError::GlContextUnavailable {
+            reason: "current context token was not provided",
+        };
+        let interop = TextureTimeError::GlInteropUnavailable {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::IOS,
+            reason: "iOS OpenGL ES IOSurface binding path is deferred",
+        };
+
+        assert!(preflight.to_string().contains("GL wrap preflight"));
+        assert!(context.to_string().contains("current context token"));
+        assert!(interop.to_string().contains("iOS"));
+        assert!(interop.to_string().contains("deferred"));
     }
 
     #[test]

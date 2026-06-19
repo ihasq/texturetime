@@ -39,6 +39,10 @@ Phase 12 wraps the initialized IOSurface-backed Metal texture as a private
 wgpu::Texture. It still does not create a GL write target, does not implement
 per-frame GPU synchronization, and does not expose a public SharedTexture.
 
+Phase 13 adds the Apple GL write target recipe and gleam current-context
+boundary described in [apple-gl.md](apple-gl.md). It does not create GL
+textures or framebuffers.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -47,8 +51,9 @@ Construction step state:
 4. Initialize GPU resource contents - implemented internally via Metal render pass clear
 5. Create wgpu-hal Metal texture wrapper - implemented internally
 6. Wrap with wgpu::Texture - implemented internally
-7. Create GL write target - future
-8. Establish GPU synchronization - future
+7. Plan GL write target - implemented internally as recipe/preflight
+8. Create GL write target - future
+9. Establish GPU synchronization - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

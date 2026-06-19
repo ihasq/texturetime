@@ -152,6 +152,8 @@ The Apple Metal / IOSurface recipe scaffold is described in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is described in
 [apple-wgpu-wrap.md](apple-wgpu-wrap.md).
+Apple GL write target planning is described in
+[apple-gl.md](apple-gl.md).
 
 ## Phase 6 backend contract flow
 
@@ -320,3 +322,29 @@ expose wgpu::Texture or Apple native handles through the public API.
 
 WrappedForWgpu is not Ready. The resource still needs a GL write target and
 cross-API GPU synchronization before it can become a usable SharedTexture.
+
+## Phase 13 Apple GL write target recipe flow
+
+```text
+private AppleWgpuTextureAllocation = WrappedForWgpu
+  |
+  v
+crate-private inspection snapshot
+  |
+  v
+AppleGlWriteTargetRecipe
+  |
+  v
+optional texturetime-gleam current-context evidence
+  |
+  v
+GlWriteTargetReadinessReport
+  |
+  v
+NotImplemented for GL object creation and per-frame GPU synchronization
+```
+
+Phase 13 does not create GL texture names, framebuffer names, CGL bindings, or
+CoreVideo texture-cache bindings. The recipe only records the planned Apple GL
+write target path. macOS plans a future CGLTexImageIOSurface2D path; iOS
+OpenGL ES IOSurface binding is deferred.

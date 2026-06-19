@@ -10,6 +10,7 @@ description = "wgpu-first shared texture builder for GL producers"
 default = []
 wgpu29 = ["dep:texturetime-wgpu29"]
 gleam = ["dep:texturetime-gleam"]
+apple-gl-gleam = ["wgpu29", "gleam", "texturetime-wgpu29/apple-gl-gleam"]
 
 [dependencies]
 texturetime-core = { version = "0.1.0", path = "../texturetime-core" }

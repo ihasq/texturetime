@@ -44,10 +44,16 @@ and lifetime invariants.
 The resulting wrapper must remain private until the backend-neutral
 SharedTexture abstraction is complete.
 
+Backend-private GL wrapping must be modeled separately from wgpu wrapping.
+A resource that is WrappedForWgpu is not Ready until GL wrapping and GPU
+synchronization are also implemented.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in
 [apple-wgpu-wrap.md](apple-wgpu-wrap.md).
+Apple GL write target planning is documented in
+[apple-gl.md](apple-gl.md).
 
 A construction description is not runtime capability proof. Runtime extension
 probing is a later phase.
