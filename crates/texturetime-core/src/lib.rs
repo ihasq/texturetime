@@ -446,6 +446,85 @@ impl GlWriteOutcome {
     }
 }
 
+/// Backend-neutral cross-API synchronization strategy.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrossApiSynchronizationStrategy {
+    /// macOS GL fence followed by a blocking client wait.
+    MacOsGlFenceClientWait,
+    /// No synchronization strategy is planned.
+    NotPlanned,
+}
+
+/// Direction of a cross-API synchronization operation.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrossApiSynchronizationDirection {
+    /// Synchronize a GL producer write before future wgpu reads.
+    GlToWgpu,
+    /// Reserved for future wgpu-to-GL ordering.
+    WgpuToGl,
+}
+
+/// Blocking cross-API synchronization wait configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CrossApiSyncWaitConfig {
+    /// Timeout in nanoseconds. Zero is invalid.
+    pub timeout_ns: u64,
+}
+
+impl CrossApiSyncWaitConfig {
+    /// Validates the wait configuration.
+    pub fn validate(&self) -> Result<(), TextureTimeError> {
+        if self.timeout_ns == 0 {
+            return Err(TextureTimeError::InvalidSynchronizationConfig {
+                reason: "cross-API synchronization timeout must be greater than zero",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for CrossApiSyncWaitConfig {
+    fn default() -> Self {
+        Self {
+            timeout_ns: 1_000_000_000,
+        }
+    }
+}
+
+/// Result of a backend-private cross-API synchronization operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CrossApiSyncOutcome {
+    /// Synchronization direction.
+    pub direction: CrossApiSynchronizationDirection,
+    /// Synchronization strategy.
+    pub strategy: CrossApiSynchronizationStrategy,
+    /// State before synchronization.
+    pub previous_state: CrossApiSyncState,
+    /// State after synchronization.
+    pub next_state: CrossApiSyncState,
+    /// Whether the operation waited for GPU completion.
+    pub waited_on_gpu_completion: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl CrossApiSyncOutcome {
+    /// Successful macOS GL-to-wgpu blocking synchronization outcome.
+    pub const fn macos_gl_to_wgpu_blocking_success(previous_state: CrossApiSyncState) -> Self {
+        Self {
+            direction: CrossApiSynchronizationDirection::GlToWgpu,
+            strategy: CrossApiSynchronizationStrategy::MacOsGlFenceClientWait,
+            previous_state,
+            next_state: CrossApiSyncState::Clean,
+            waited_on_gpu_completion: true,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// CPU-side access state for GL writes and wgpu reads.
 ///
 /// This models API access ordering only. It is not GPU synchronization.
@@ -947,6 +1026,26 @@ pub enum TextureTimeError {
         backend: BackendKind,
         reason: &'static str,
     },
+    /// Backend-private cross-API synchronization failed.
+    CrossApiSynchronizationFailed {
+        backend: BackendKind,
+        direction: CrossApiSynchronizationDirection,
+        reason: &'static str,
+    },
+    /// Backend-private cross-API synchronization timed out.
+    CrossApiSynchronizationTimedOut {
+        backend: BackendKind,
+        direction: CrossApiSynchronizationDirection,
+        timeout_ns: u64,
+    },
+    /// Cross-API synchronization was requested in the wrong state.
+    InvalidCrossApiSyncState {
+        backend: BackendKind,
+        current: CrossApiSyncState,
+        expected: CrossApiSyncState,
+    },
+    /// Cross-API synchronization configuration is invalid.
+    InvalidSynchronizationConfig { reason: &'static str },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -1122,6 +1221,39 @@ impl fmt::Display for TextureTimeError {
                     "synchronization required for backend {backend:?}: {reason}"
                 )
             }
+            Self::CrossApiSynchronizationFailed {
+                backend,
+                direction,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "cross-API synchronization failed for backend {backend:?} direction {direction:?}: {reason}"
+                )
+            }
+            Self::CrossApiSynchronizationTimedOut {
+                backend,
+                direction,
+                timeout_ns,
+            } => {
+                write!(
+                    f,
+                    "cross-API synchronization timed out for backend {backend:?} direction {direction:?} after {timeout_ns} ns"
+                )
+            }
+            Self::InvalidCrossApiSyncState {
+                backend,
+                current,
+                expected,
+            } => {
+                write!(
+                    f,
+                    "invalid cross-API sync state for backend {backend:?}: current {current:?}, expected {expected:?}"
+                )
+            }
+            Self::InvalidSynchronizationConfig { reason } => {
+                write!(f, "invalid synchronization config: {reason}")
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -1260,6 +1392,59 @@ mod tests {
             outcome.sync_state,
             CrossApiSyncState::GlWritePendingWgpuSync
         );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn cross_api_sync_strategy_and_direction_exist() {
+        assert_eq!(
+            CrossApiSynchronizationStrategy::MacOsGlFenceClientWait,
+            CrossApiSynchronizationStrategy::MacOsGlFenceClientWait
+        );
+        assert_eq!(
+            CrossApiSynchronizationDirection::GlToWgpu,
+            CrossApiSynchronizationDirection::GlToWgpu
+        );
+    }
+
+    #[test]
+    fn cross_api_sync_wait_config_default_is_finite_and_nonzero() {
+        let config = CrossApiSyncWaitConfig::default();
+
+        assert_eq!(config.timeout_ns, 1_000_000_000);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn cross_api_sync_wait_config_rejects_zero_timeout() {
+        let config = CrossApiSyncWaitConfig { timeout_ns: 0 };
+
+        assert!(matches!(
+            config.validate(),
+            Err(TextureTimeError::InvalidSynchronizationConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn cross_api_sync_outcome_transitions_pending_gl_write_to_clean() {
+        let outcome = CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+            CrossApiSyncState::GlWritePendingWgpuSync,
+        );
+
+        assert_eq!(
+            outcome.direction,
+            CrossApiSynchronizationDirection::GlToWgpu
+        );
+        assert_eq!(
+            outcome.strategy,
+            CrossApiSynchronizationStrategy::MacOsGlFenceClientWait
+        );
+        assert_eq!(
+            outcome.previous_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+        assert_eq!(outcome.next_state, CrossApiSyncState::Clean);
+        assert!(outcome.waited_on_gpu_completion);
         assert!(!outcome.supports_cpu_fallback);
     }
 
@@ -1718,6 +1903,37 @@ mod tests {
         assert!(invalid.to_string().contains("invalid GL write"));
         assert!(invalid.to_string().contains("source rectangle"));
         assert!(sync.to_string().contains("synchronization required"));
+    }
+
+    #[test]
+    fn cross_api_sync_errors_display_backend_neutral_context() {
+        let failed = TextureTimeError::CrossApiSynchronizationFailed {
+            backend: BackendKind::Metal,
+            direction: CrossApiSynchronizationDirection::GlToWgpu,
+            reason: "GL fence wait failed",
+        };
+        let timeout = TextureTimeError::CrossApiSynchronizationTimedOut {
+            backend: BackendKind::Metal,
+            direction: CrossApiSynchronizationDirection::GlToWgpu,
+            timeout_ns: 1,
+        };
+        let invalid_state = TextureTimeError::InvalidCrossApiSyncState {
+            backend: BackendKind::Metal,
+            current: CrossApiSyncState::Clean,
+            expected: CrossApiSyncState::GlWritePendingWgpuSync,
+        };
+        let invalid_config = TextureTimeError::InvalidSynchronizationConfig {
+            reason: "timeout must be nonzero",
+        };
+
+        assert!(failed
+            .to_string()
+            .contains("cross-API synchronization failed"));
+        assert!(failed.to_string().contains("GlToWgpu"));
+        assert!(timeout.to_string().contains("timed out"));
+        assert!(timeout.to_string().contains("1 ns"));
+        assert!(invalid_state.to_string().contains("expected"));
+        assert!(invalid_config.to_string().contains("nonzero"));
     }
 
     #[test]

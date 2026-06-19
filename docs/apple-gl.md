@@ -2,10 +2,12 @@
 
 Apple GL write target plan:
 
-- Phase 15 implements a private macOS GL producer blit from the current `GL_READ_FRAMEBUFFER`.
+- Phase 16 implements a private macOS GL-to-wgpu blocking synchronization barrier.
 - It creates a GL texture and framebuffer internally on macOS only.
 - It can blit color from the currently-bound read framebuffer into the private target.
-- It does not implement per-frame GPU synchronization.
+- It can wait for the pending GL write before future private wgpu reads.
+- It does not implement optimized asynchronous cross-API synchronization.
+- It does not expose a public wgpu texture.
 - It does not expose GL object ids publicly.
 - macOS planned path is CGLTexImageIOSurface2D.
 - iOS OpenGL ES IOSurface binding is deferred.
@@ -41,6 +43,18 @@ Phase 15 does not use glFlush, glFinish, GL fence objects, MTLSharedEvent, CPU
 readback, or staging buffers. AccessTracker is used only for CPU-side API
 ordering and does not make GL writes visible to wgpu.
 
+Phase 16 implements a private macOS GL-to-wgpu blocking synchronization
+barrier. After a successful GL producer blit, the resource is
+GlWritePendingWgpuSync. The synchronization step inserts a GL fence and blocks
+with glClientWaitSync. Only after the fence is signaled may the backend mark
+the state Clean again.
+
+This is a correctness-first blocking synchronization path. It may stall the CPU.
+It is not CPU readback. It is not an optimized asynchronous cross-API
+synchronization protocol. It does not expose a public wgpu texture.
+
+glFlush alone is not used as a completion proof. glFinish is not used.
+
 GL target creation temporarily mutates current GL binding state. The
 implementation saves and restores framebuffer and texture-rectangle bindings as
 part of target creation. During creation, callers should still treat the
@@ -63,6 +77,7 @@ macOS:
 - Checks framebuffer completeness before returning a target owner
 - Provides a private full-surface color blit from current GL_READ_FRAMEBUFFER
 - Marks the resource GlWritePendingWgpuSync after a successful blit
+- Provides a private blocking GL fence/client-wait barrier that returns the state to Clean
 - Texture rectangle coordinate and sampling semantics are a future API note
 
 iOS:
@@ -108,3 +123,23 @@ The Phase 15 blit operation is crate-private and macOS-only. It:
 
 The operation is not a synchronization primitive. The private wgpu texture must
 not be read until a later backend synchronization phase clears the pending state.
+
+## GL-to-wgpu Synchronization
+
+The Phase 16 synchronization operation is crate-private and macOS-only. It:
+
+- requires the private target lifecycle to be WrappedForGl
+- requires ResourceInitialization::Initialized
+- requires CrossApiSyncState::GlWritePendingWgpuSync before waiting
+- requires AccessTracker state to be Idle
+- requires a nonzero finite timeout configuration
+- verifies that CGL has a current context
+- creates a GL fence
+- waits with glClientWaitSync and GL_SYNC_FLUSH_COMMANDS_BIT
+- deletes the GL sync object on every path after creation
+- sets CrossApiSyncState::Clean only after a successful wait
+
+Timeout or wait failure leaves the target in GlWritePendingWgpuSync. Clean means
+the pending GL producer write has passed the private macOS barrier for future
+backend operations. It is not public SharedTexture readiness and it does not
+make private handles public.

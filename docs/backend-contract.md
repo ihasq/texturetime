@@ -62,6 +62,15 @@ makes the result visible to wgpu.
 Backend write APIs must not accept arbitrary GL texture ids as imported shared
 resources.
 
+Backend-private cross-API synchronization must explicitly update
+CrossApiSyncState.
+A backend may use a blocking correctness-first path before optimized
+asynchronous synchronization exists, but it must not describe that path as
+zero-copy or non-blocking.
+
+Synchronization completion is separate from public texture access.
+A Clean sync state does not by itself make private handles public.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

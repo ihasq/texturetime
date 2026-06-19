@@ -6,7 +6,8 @@
 use core::fmt;
 
 use texturetime_core::{
-    plan_synchronization, AccessState, AccessTracker, BackendKind, CrossApiSyncState, GlBlitFilter,
+    plan_synchronization, AccessState, AccessTracker, BackendKind, CrossApiSyncOutcome,
+    CrossApiSyncState, CrossApiSyncWaitConfig, CrossApiSynchronizationDirection, GlBlitFilter,
     GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
     PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
     TextureTimeFormat,
@@ -136,6 +137,21 @@ impl AppleGlWriteTargetState {
             sync_state: CrossApiSyncState::Clean,
         }
     }
+
+    fn pending_wgpu_sync() -> Self {
+        Self {
+            sync_state: CrossApiSyncState::GlWritePendingWgpuSync,
+            ..Self::ready_for_blit()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AppleGlClientWaitResult {
+    AlreadySignaled,
+    ConditionSatisfied,
+    TimeoutExpired,
+    WaitFailed,
 }
 
 fn validate_gl_blit_preconditions(
@@ -176,6 +192,87 @@ fn validate_gl_blit_preconditions(
 fn apply_successful_gl_blit_state(state: &mut AppleGlWriteTargetState) -> GlWriteOutcome {
     state.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
     GlWriteOutcome::full_surface_pending_wgpu_sync()
+}
+
+fn validate_gl_to_wgpu_sync_preconditions(
+    state: AppleGlWriteTargetState,
+    tracker: &AccessTracker,
+    config: CrossApiSyncWaitConfig,
+) -> Result<(), TextureTimeError> {
+    config.validate()?;
+
+    if state.lifecycle != ResourceLifecycle::WrappedForGl {
+        return Err(TextureTimeError::InvalidGlWrite {
+            backend: BackendKind::Metal,
+            reason: "GL-to-wgpu synchronization requires WrappedForGl lifecycle",
+        });
+    }
+
+    if state.ownership != ResourceOwnership::TextureTimeOwned {
+        return Err(TextureTimeError::InvalidGlWrite {
+            backend: BackendKind::Metal,
+            reason: "GL-to-wgpu synchronization requires texturetime-owned resources",
+        });
+    }
+
+    if state.initialization != ResourceInitialization::Initialized {
+        return Err(TextureTimeError::UninitializedResource {
+            backend: BackendKind::Metal,
+            resource: "macOS CGL IOSurface target",
+        });
+    }
+
+    if state.sync_state != CrossApiSyncState::GlWritePendingWgpuSync {
+        return Err(TextureTimeError::InvalidCrossApiSyncState {
+            backend: BackendKind::Metal,
+            current: state.sync_state,
+            expected: CrossApiSyncState::GlWritePendingWgpuSync,
+        });
+    }
+
+    let current = tracker.state();
+    if current != AccessState::Idle {
+        return Err(TextureTimeError::AccessConflict {
+            current,
+            requested: AccessState::Idle,
+        });
+    }
+
+    Ok(())
+}
+
+fn apply_successful_gl_to_wgpu_sync_state(
+    state: &mut AppleGlWriteTargetState,
+) -> CrossApiSyncOutcome {
+    let previous_state = state.sync_state;
+    state.sync_state = CrossApiSyncState::Clean;
+    CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(previous_state)
+}
+
+fn apply_gl_client_wait_result_to_sync_state(
+    state: &mut AppleGlWriteTargetState,
+    wait_result: AppleGlClientWaitResult,
+    config: CrossApiSyncWaitConfig,
+) -> Result<CrossApiSyncOutcome, TextureTimeError> {
+    match wait_result {
+        AppleGlClientWaitResult::AlreadySignaled | AppleGlClientWaitResult::ConditionSatisfied => {
+            Ok(apply_successful_gl_to_wgpu_sync_state(state))
+        }
+        AppleGlClientWaitResult::TimeoutExpired => {
+            Err(TextureTimeError::CrossApiSynchronizationTimedOut {
+                backend: BackendKind::Metal,
+                direction: CrossApiSynchronizationDirection::GlToWgpu,
+                timeout_ns: config.timeout_ns,
+            })
+        }
+        AppleGlClientWaitResult::WaitFailed => {
+            Err(TextureTimeError::CrossApiSynchronizationFailed {
+                backend: BackendKind::Metal,
+                direction: CrossApiSynchronizationDirection::GlToWgpu,
+                reason: "GL client wait failed",
+            })
+        }
+    }
 }
 
 fn begin_gl_blit_access(
@@ -273,6 +370,12 @@ impl AppleGlWriteTargetAllocation<'_, '_> {
     fn record_successful_blit(&mut self) -> GlWriteOutcome {
         self.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
         GlWriteOutcome::full_surface_pending_wgpu_sync()
+    }
+
+    fn record_successful_gl_to_wgpu_sync(&mut self) -> CrossApiSyncOutcome {
+        let previous_state = self.sync_state;
+        self.sync_state = CrossApiSyncState::Clean;
+        CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(previous_state)
     }
 }
 
@@ -613,6 +716,25 @@ const GL_COLOR_BUFFER_BIT: gleam::gl::GLbitfield = 0x0000_4000;
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 // OpenGL GL_NO_ERROR.
 const GL_NO_ERROR: gleam::gl::GLenum = 0;
+#[cfg(feature = "apple-gl-gleam")]
+// OpenGL 3.2 GL_SYNC_GPU_COMMANDS_COMPLETE.
+const GL_SYNC_GPU_COMMANDS_COMPLETE: gleam::gl::GLenum = 0x9117;
+#[cfg(feature = "apple-gl-gleam")]
+// OpenGL 3.2 GL_SYNC_FLUSH_COMMANDS_BIT. Used only as a client-wait flag,
+// not as a standalone flush call.
+const GL_SYNC_FLUSH_COMMANDS_BIT: gleam::gl::GLbitfield = 0x0000_0001;
+#[cfg(feature = "apple-gl-gleam")]
+// OpenGL 3.2 GL_ALREADY_SIGNALED.
+const GL_ALREADY_SIGNALED: gleam::gl::GLenum = 0x911A;
+#[cfg(feature = "apple-gl-gleam")]
+// OpenGL 3.2 GL_TIMEOUT_EXPIRED.
+const GL_TIMEOUT_EXPIRED: gleam::gl::GLenum = 0x911B;
+#[cfg(feature = "apple-gl-gleam")]
+// OpenGL 3.2 GL_CONDITION_SATISFIED.
+const GL_CONDITION_SATISFIED: gleam::gl::GLenum = 0x911C;
+#[cfg(feature = "apple-gl-gleam")]
+// OpenGL 3.2 GL_WAIT_FAILED.
+const GL_WAIT_FAILED: gleam::gl::GLenum = 0x911D;
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 struct GlFramebufferBindingRestore<'gl> {
@@ -701,6 +823,78 @@ fn check_gl_blit_error(gl: &dyn gleam::gl::Gl) -> Result<(), TextureTimeError> {
             reason: "OpenGL error after blit",
         })
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn check_gl_sync_error(
+    gl: &dyn gleam::gl::Gl,
+    reason: &'static str,
+) -> Result<(), TextureTimeError> {
+    let error = gl.get_error();
+    if error == GL_NO_ERROR {
+        Ok(())
+    } else {
+        Err(TextureTimeError::CrossApiSynchronizationFailed {
+            backend: BackendKind::Metal,
+            direction: CrossApiSynchronizationDirection::GlToWgpu,
+            reason,
+        })
+    }
+}
+
+#[cfg(feature = "apple-gl-gleam")]
+fn map_gl_client_wait_result(status: gleam::gl::GLenum) -> AppleGlClientWaitResult {
+    match status {
+        GL_ALREADY_SIGNALED => AppleGlClientWaitResult::AlreadySignaled,
+        GL_CONDITION_SATISFIED => AppleGlClientWaitResult::ConditionSatisfied,
+        GL_TIMEOUT_EXPIRED => AppleGlClientWaitResult::TimeoutExpired,
+        GL_WAIT_FAILED => AppleGlClientWaitResult::WaitFailed,
+        _ => AppleGlClientWaitResult::WaitFailed,
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn delete_macos_gl_sync(gl: &dyn gleam::gl::Gl, sync: gleam::gl::GLsync) {
+    // glDeleteSync has no direct Rust Result path through gleam. Any GL error
+    // remains backend-private and does not affect the fact that a successful
+    // wait is the only state transition proof.
+    gl.delete_sync(sync);
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn wait_for_macos_gl_fence(
+    gl: &dyn gleam::gl::Gl,
+    config: CrossApiSyncWaitConfig,
+) -> Result<(), TextureTimeError> {
+    let sync = gl.fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if sync.is_null() {
+        let _ = gl.get_error();
+        return Err(TextureTimeError::CrossApiSynchronizationFailed {
+            backend: BackendKind::Metal,
+            direction: CrossApiSynchronizationDirection::GlToWgpu,
+            reason: "glFenceSync returned null",
+        });
+    }
+
+    if let Err(error) = check_gl_sync_error(gl, "OpenGL error after glFenceSync") {
+        delete_macos_gl_sync(gl, sync);
+        return Err(error);
+    }
+
+    let wait_status = gl.client_wait_sync(sync, GL_SYNC_FLUSH_COMMANDS_BIT, config.timeout_ns);
+    if let Err(error) = check_gl_sync_error(gl, "OpenGL error after glClientWaitSync") {
+        delete_macos_gl_sync(gl, sync);
+        return Err(error);
+    }
+
+    let result = apply_gl_client_wait_result_to_sync_state(
+        &mut AppleGlWriteTargetState::pending_wgpu_sync(),
+        map_gl_client_wait_result(wait_status),
+        config,
+    )
+    .map(|_| ());
+    delete_macos_gl_sync(gl, sync);
+    result
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
@@ -873,6 +1067,23 @@ pub(crate) fn blit_current_read_framebuffer_to_macos_cgl_target(
     }
 
     Ok(target.record_successful_blit())
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn synchronize_macos_gl_write_for_wgpu_read(
+    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+    config: CrossApiSyncWaitConfig,
+) -> Result<CrossApiSyncOutcome, TextureTimeError> {
+    validate_gl_to_wgpu_sync_preconditions(target.blit_state(), tracker, config)?;
+
+    {
+        let _cgl_context = macos_cgl::current_context()?;
+        let gl = target.gl.gl();
+        wait_for_macos_gl_fence(gl, config)?;
+    }
+
+    Ok(target.record_successful_gl_to_wgpu_sync())
 }
 
 #[cfg(test)]
@@ -1212,6 +1423,167 @@ mod tests {
     }
 
     #[test]
+    fn gl_to_wgpu_sync_preconditions_require_pending_state() {
+        let tracker = AccessTracker::new();
+        let config = CrossApiSyncWaitConfig::default();
+
+        let clean_error = validate_gl_to_wgpu_sync_preconditions(
+            AppleGlWriteTargetState::ready_for_blit(),
+            &tracker,
+            config,
+        )
+        .unwrap_err();
+        let mut unknown = AppleGlWriteTargetState::pending_wgpu_sync();
+        unknown.sync_state = CrossApiSyncState::Unknown;
+        let unknown_error =
+            validate_gl_to_wgpu_sync_preconditions(unknown, &tracker, config).unwrap_err();
+
+        assert!(matches!(
+            clean_error,
+            TextureTimeError::InvalidCrossApiSyncState {
+                backend: BackendKind::Metal,
+                current: CrossApiSyncState::Clean,
+                expected: CrossApiSyncState::GlWritePendingWgpuSync,
+            }
+        ));
+        assert!(matches!(
+            unknown_error,
+            TextureTimeError::InvalidCrossApiSyncState {
+                backend: BackendKind::Metal,
+                current: CrossApiSyncState::Unknown,
+                expected: CrossApiSyncState::GlWritePendingWgpuSync,
+            }
+        ));
+    }
+
+    #[test]
+    fn gl_to_wgpu_sync_preconditions_reject_zero_timeout() {
+        let tracker = AccessTracker::new();
+        let config = CrossApiSyncWaitConfig { timeout_ns: 0 };
+
+        let error = validate_gl_to_wgpu_sync_preconditions(
+            AppleGlWriteTargetState::pending_wgpu_sync(),
+            &tracker,
+            config,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidSynchronizationConfig { .. }
+        ));
+    }
+
+    #[test]
+    fn gl_to_wgpu_sync_preconditions_reject_non_idle_access_tracker() {
+        let tracker = AccessTracker::new();
+        let _permit = tracker.begin_gl_write().unwrap();
+
+        let error = validate_gl_to_wgpu_sync_preconditions(
+            AppleGlWriteTargetState::pending_wgpu_sync(),
+            &tracker,
+            CrossApiSyncWaitConfig::default(),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::GlWriting,
+                requested: AccessState::Idle
+            }
+        ));
+    }
+
+    #[test]
+    fn successful_gl_to_wgpu_sync_state_transitions_to_clean() {
+        let mut state = AppleGlWriteTargetState::pending_wgpu_sync();
+        let outcome = apply_successful_gl_to_wgpu_sync_state(&mut state);
+
+        assert_eq!(state.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(
+            outcome.previous_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+        assert_eq!(outcome.next_state, CrossApiSyncState::Clean);
+        assert_eq!(
+            outcome.direction,
+            CrossApiSynchronizationDirection::GlToWgpu
+        );
+        assert_eq!(
+            outcome.strategy,
+            texturetime_core::CrossApiSynchronizationStrategy::MacOsGlFenceClientWait
+        );
+        assert!(outcome.waited_on_gpu_completion);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn sync_timeout_and_wait_failure_leave_pending_state() {
+        let config = CrossApiSyncWaitConfig { timeout_ns: 7 };
+        let mut timeout_state = AppleGlWriteTargetState::pending_wgpu_sync();
+        let timeout = apply_gl_client_wait_result_to_sync_state(
+            &mut timeout_state,
+            AppleGlClientWaitResult::TimeoutExpired,
+            config,
+        )
+        .unwrap_err();
+        let mut failed_state = AppleGlWriteTargetState::pending_wgpu_sync();
+        let failed = apply_gl_client_wait_result_to_sync_state(
+            &mut failed_state,
+            AppleGlClientWaitResult::WaitFailed,
+            config,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            timeout_state.sync_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+        assert_eq!(
+            failed_state.sync_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+        assert!(matches!(
+            timeout,
+            TextureTimeError::CrossApiSynchronizationTimedOut {
+                backend: BackendKind::Metal,
+                direction: CrossApiSynchronizationDirection::GlToWgpu,
+                timeout_ns: 7,
+            }
+        ));
+        assert!(matches!(
+            failed,
+            TextureTimeError::CrossApiSynchronizationFailed {
+                backend: BackendKind::Metal,
+                direction: CrossApiSynchronizationDirection::GlToWgpu,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(feature = "apple-gl-gleam")]
+    #[test]
+    fn gl_client_wait_result_mapping_is_explicit() {
+        assert_eq!(
+            map_gl_client_wait_result(GL_ALREADY_SIGNALED),
+            AppleGlClientWaitResult::AlreadySignaled
+        );
+        assert_eq!(
+            map_gl_client_wait_result(GL_CONDITION_SATISFIED),
+            AppleGlClientWaitResult::ConditionSatisfied
+        );
+        assert_eq!(
+            map_gl_client_wait_result(GL_TIMEOUT_EXPIRED),
+            AppleGlClientWaitResult::TimeoutExpired
+        );
+        assert_eq!(
+            map_gl_client_wait_result(GL_WAIT_FAILED),
+            AppleGlClientWaitResult::WaitFailed
+        );
+    }
+
+    #[test]
     fn recipe_steps_are_planning_only() {
         assert_eq!(
             APPLE_GL_WRITE_TARGET_STEPS,
@@ -1260,9 +1632,18 @@ mod tests {
         ];
         let forbidden = [
             ["glBlit", "Framebuffer"].concat(),
+            ["glFence", "Sync"].concat(),
+            ["glClient", "WaitSync"].concat(),
+            ["glDelete", "Sync"].concat(),
             ["glRead", "Pixels"].concat(),
             [".blit", "_framebuffer"].concat(),
+            [".fence", "_sync"].concat(),
+            [".client", "_wait_sync"].concat(),
+            [".delete", "_sync"].concat(),
             [".flush", "("].concat(),
+            [".finish", "("].concat(),
+            ["gl", "Finish"].concat(),
+            ["gl", "Flush"].concat(),
             ["from_gl", "_texture"].concat(),
             ["import_gl", "_texture"].concat(),
             ["pub struct ", "GlTextureId"].concat(),
@@ -1283,9 +1664,18 @@ mod tests {
         assert!(apple_gl.contains("CGLTexImageIOSurface2D"));
         assert!(apple_gl.contains("CGLGetCurrentContext"));
         assert!(apple_gl.contains(&["glBlit", "Framebuffer"].concat()));
+        assert!(apple_gl.contains(&["glFence", "Sync"].concat()));
+        assert!(apple_gl.contains(&["glClient", "WaitSync"].concat()));
+        assert!(apple_gl.contains(&["glDelete", "Sync"].concat()));
         assert!(!apple_gl.contains(&["glRead", "Pixels"].concat()));
         assert!(apple_gl.contains(&[".blit", "_framebuffer"].concat()));
+        assert!(apple_gl.contains(&[".fence", "_sync"].concat()));
+        assert!(apple_gl.contains(&[".client", "_wait_sync"].concat()));
+        assert!(apple_gl.contains(&[".delete", "_sync"].concat()));
         assert!(!apple_gl.contains(&[".flush", "("].concat()));
+        assert!(!apple_gl.contains(&[".finish", "("].concat()));
+        assert!(!apple_gl.contains(&["gl", "Finish"].concat()));
+        assert!(!apple_gl.contains(&["gl", "Flush"].concat()));
     }
 
     #[test]
@@ -1314,6 +1704,7 @@ mod tests {
                 "MTLDevice".to_owned(),
                 "CGLContextObj".to_owned(),
                 "CFTypeRef".to_owned(),
+                "GLsync".to_owned(),
                 "raw_iosurface".to_owned(),
                 "raw_mtl_texture".to_owned(),
                 ["pub fn ", "wgpu_texture"].concat(),

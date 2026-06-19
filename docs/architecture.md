@@ -381,3 +381,32 @@ Phase 15 does not accept a source framebuffer id. The GL producer must bind the
 desired source to GL_READ_FRAMEBUFFER before the private blit operation. A
 successful blit does not make wgpu reads safe; it only records that a future
 backend synchronization step is required.
+
+## Phase 16 macOS GL-to-wgpu sync flow
+
+```text
+private AppleGlWriteTargetAllocation = GlWritePendingWgpuSync
+  |
+  v
+validate AccessTracker::state() == Idle
+  |
+  v
+glFenceSync
+  |
+  v
+glClientWaitSync with GL_SYNC_FLUSH_COMMANDS_BIT
+  |
+  v
+glDeleteSync
+  |
+  v
+CrossApiSyncState = Clean
+  |
+  v
+NotImplemented for public wgpu read access and public SharedTexture construction
+```
+
+Phase 16 is a blocking correctness-first GL-to-wgpu synchronization barrier.
+It does not use glFinish, does not perform CPU readback, and does not expose the
+private wgpu::Texture publicly. Timeout or wait failure leaves the resource in
+GlWritePendingWgpuSync.

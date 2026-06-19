@@ -54,6 +54,11 @@ into the private IOSurface-backed target and marks the resource as pending wgpu
 synchronization. It still does not make wgpu reads safe and does not implement
 per-frame GPU synchronization.
 
+Phase 16 adds the private macOS GL-to-wgpu blocking synchronization barrier
+described in [apple-gl.md](apple-gl.md). It waits for the pending GL write with
+a GL fence/client-wait path and returns the backend sync state to Clean. It does
+not expose public wgpu texture access or public SharedTexture construction.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -65,8 +70,9 @@ Construction step state:
 7. Plan GL write target - implemented internally as recipe/preflight
 8. Create macOS GL write target - implemented internally
 9. GL producer blit into target - implemented internally, marks pending wgpu sync
-10. Establish GPU synchronization - future
-11. Public SharedTexture API - future
+10. GL-to-wgpu blocking synchronization - implemented internally
+11. Private wgpu read lease / view API - future
+12. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

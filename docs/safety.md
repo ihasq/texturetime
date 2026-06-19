@@ -164,3 +164,16 @@ phase establishes visibility and ordering for wgpu.
 Source framebuffer invariant:
 texturetime does not own or import the source framebuffer.
 The source must already be bound to GL_READ_FRAMEBUFFER by the GL producer.
+
+GL-to-wgpu synchronization invariant:
+A GL producer write is not visible to wgpu until the backend has completed the
+GL-to-wgpu synchronization step and transitioned the resource from
+GlWritePendingWgpuSync back to Clean.
+
+The Phase 16 synchronization path is blocking and correctness-first.
+It waits for GL fence completion on the CPU but does not read texture contents
+back to the CPU.
+
+AccessTracker is still CPU-side API ordering only.
+The GL fence/client-wait path is the backend-private GPU completion barrier for
+the macOS GL-to-wgpu direction.
