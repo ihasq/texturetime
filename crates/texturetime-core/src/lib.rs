@@ -39,6 +39,30 @@ pub enum InteropPath {
     Dx12D3D11SharedHandle,
 }
 
+/// Returns whether a backend is in texturetime's native backend support plan.
+///
+/// Unsupported environments are expected to fail explicitly instead of falling
+/// back to CPU readback.
+pub const fn supports_backend(kind: BackendKind) -> bool {
+    match kind {
+        BackendKind::Vulkan | BackendKind::Metal | BackendKind::Dx12 => true,
+        BackendKind::Unknown => false,
+    }
+}
+
+/// Returns the planned interop path for a backend.
+///
+/// Phase 2 still uses this only for capability reporting; no native interop is
+/// performed here.
+pub const fn planned_interop_path(kind: BackendKind) -> Option<InteropPath> {
+    match kind {
+        BackendKind::Vulkan => Some(InteropPath::VulkanExternalMemoryFd),
+        BackendKind::Metal => Some(InteropPath::MetalIoSurface),
+        BackendKind::Dx12 => Some(InteropPath::Dx12D3D11SharedHandle),
+        BackendKind::Unknown => None,
+    }
+}
+
 /// Texture formats accepted by the Phase 1 API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextureTimeFormat {
@@ -145,6 +169,30 @@ impl TextureTimeCapabilities {
     }
 }
 
+/// Returns Phase 2 capability shape for a backend without runtime detection.
+///
+/// `supports_cpu_fallback` is always false. GPU-side blits may still happen
+/// when producers populate shared targets; CPU readback does not.
+pub const fn capabilities_for_backend(backend: BackendKind) -> TextureTimeCapabilities {
+    TextureTimeCapabilities::new(backend, planned_interop_path(backend), false)
+}
+
+/// Backend-neutral trait implemented by versioned wgpu adapter crates.
+///
+/// Associated types keep the concrete `wgpu` type universe out of core.
+pub trait WgpuAdapter {
+    /// Concrete device type owned by a versioned adapter crate.
+    type Device;
+    /// Concrete texture type owned by a versioned adapter crate.
+    type Texture;
+
+    /// Returns the backend represented by this adapter.
+    fn backend_kind(&self) -> BackendKind;
+
+    /// Returns capability reporting for this adapter.
+    fn capabilities(&self) -> TextureTimeCapabilities;
+}
+
 /// Error type for texturetime operations.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,5 +292,31 @@ mod tests {
         );
 
         assert!(!capabilities.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn support_helpers_classify_backends() {
+        assert!(supports_backend(BackendKind::Vulkan));
+        assert!(supports_backend(BackendKind::Metal));
+        assert!(supports_backend(BackendKind::Dx12));
+        assert!(!supports_backend(BackendKind::Unknown));
+    }
+
+    #[test]
+    fn generated_capabilities_do_not_enable_cpu_fallback() {
+        let capabilities = capabilities_for_backend(BackendKind::Dx12);
+
+        assert!(!capabilities.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn documentation_states_core_dependency_boundary() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let readme = std::fs::read_to_string(root.join("README.md")).unwrap();
+        let architecture = std::fs::read_to_string(root.join("docs/architecture.md")).unwrap();
+
+        assert!(readme.contains("The core crate does not depend on wgpu or wgpu-hal."));
+        assert!(architecture
+            .contains("The core crate remains independent from wgpu, wgpu-hal, and GL crates."));
     }
 }

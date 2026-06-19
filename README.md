@@ -32,6 +32,24 @@ from them without CPU readback.
 - Abstracting over all possible OpenGL implementations
 - Replacing wgpu-hal
 
+## Versioning policy
+
+texturetime follows versioned adapter crates for wgpu integration.
+
+A crate such as texturetime-wgpu29 is tied to the wgpu 29 / wgpu-hal 29 type
+universe. This avoids mixing wgpu-hal types from different crate versions.
+
+The core crate does not depend on wgpu or wgpu-hal.
+
+texturetime does not attempt to implement its own HAL. It uses the wgpu device
+supplied by the importing application and keeps wgpu-hal usage inside versioned
+adapter crates.
+
+The façade crate exposes adapter crates through feature names that include the
+wgpu major version, such as `wgpu29`. Future adapters such as `wgpu30` should be
+added as separate crates instead of widening an existing adapter crate across
+multiple wgpu type universes.
+
 ## Phase 1
 
 Phase 1 defines the API contract and pure Rust types only. It intentionally does

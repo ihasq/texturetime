@@ -2,5 +2,7 @@
 members = [
     "crates/texturetime-core",
     "crates/texturetime",
+    "crates/texturetime-wgpu29",
+    "crates/texturetime-gleam",
 ]
 resolver = "2"

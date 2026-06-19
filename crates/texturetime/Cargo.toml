@@ -8,8 +8,10 @@ description = "wgpu-first shared texture builder for GL producers"
 
 [features]
 default = []
-wgpu = []
-servo-gl = []
+wgpu29 = ["dep:texturetime-wgpu29"]
+gleam = ["dep:texturetime-gleam"]
 
 [dependencies]
 texturetime-core = { version = "0.1.0", path = "../texturetime-core" }
+texturetime-wgpu29 = { version = "0.1.0", path = "../texturetime-wgpu29", optional = true }
+texturetime-gleam = { version = "0.1.0", path = "../texturetime-gleam", optional = true }

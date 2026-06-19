@@ -25,3 +25,30 @@ not.
 Phase 1 defines the public contract and pure Rust types. Native backend interop,
 raw handles, GL function pointers, and wgpu-hal integration are intentionally
 left for later phases.
+
+## Phase 2 dependency graph
+
+```text
+texturetime-core
+  ^
+  |- texturetime
+  |- texturetime-wgpu29
+  `- texturetime-gleam
+```
+
+The versioned wgpu adapter owns all references to wgpu and wgpu-hal types.
+The core crate remains independent from wgpu, wgpu-hal, and GL crates.
+
+texturetime does not create its own Vulkan, Metal, D3D12, EGL, or GL device.
+It uses the device or wrapper supplied by the importing application and keeps
+backend-specific integration inside adapter crates.
+
+## Backend support plan
+
+```text
+Vulkan: planned via external memory fd
+Metal: planned via IOSurface
+Dx12: planned via D3D11/D3D12 shared handle
+OpenGL wgpu backend: not supported
+WebGPU/WebGL: not supported
+```

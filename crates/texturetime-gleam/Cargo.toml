@@ -1,0 +1,11 @@
+[package]
+name = "texturetime-gleam"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ihasq/texturetime"
+description = "gleam adapter boundary for texturetime"
+
+[dependencies]
+texturetime-core = { version = "0.1.0", path = "../texturetime-core" }
+gleam = "0.15.1"

@@ -1,0 +1,12 @@
+[package]
+name = "texturetime-wgpu29"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ihasq/texturetime"
+description = "wgpu 29 adapter boundary for texturetime"
+
+[dependencies]
+texturetime-core = { version = "0.1.0", path = "../texturetime-core" }
+wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "metal", "dx12"] }
+wgpu-hal = { version = "29", default-features = false, features = ["vulkan", "metal", "dx12"] }

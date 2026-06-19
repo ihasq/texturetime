@@ -7,10 +7,13 @@
 //! GPU blits may still happen when producers populate shared targets; CPU
 //! readback does not.
 
-pub use texturetime_core::{
-    BackendKind, InteropPath, SharedTextureDescriptor, TextureTimeCapabilities, TextureTimeError,
-    TextureTimeFormat, TextureTimeUsage,
-};
+pub use texturetime_core::*;
+
+#[cfg(feature = "wgpu29")]
+pub use texturetime_wgpu29 as wgpu29;
+
+#[cfg(feature = "gleam")]
+pub use texturetime_gleam as gleam;
 
 /// Builder for a texturetime-owned shared target.
 #[derive(Debug, Clone)]
@@ -49,32 +52,6 @@ impl SharedTextureBuilder {
 #[derive(Debug)]
 pub struct SharedTexture {
     _private: (),
-}
-
-/// Returns Phase 1 capability shape for a backend without runtime detection.
-///
-/// `supports_cpu_fallback` is always false. `supports_zero_copy` is false until
-/// backend interop is implemented and verified.
-pub const fn capabilities_for_backend(backend: BackendKind) -> TextureTimeCapabilities {
-    match backend {
-        BackendKind::Vulkan => TextureTimeCapabilities::new(
-            BackendKind::Vulkan,
-            Some(InteropPath::VulkanExternalMemoryFd),
-            false,
-        ),
-        BackendKind::Metal => TextureTimeCapabilities::new(
-            BackendKind::Metal,
-            Some(InteropPath::MetalIoSurface),
-            false,
-        ),
-        BackendKind::Dx12 => TextureTimeCapabilities::new(
-            BackendKind::Dx12,
-            Some(InteropPath::Dx12D3D11SharedHandle),
-            false,
-        ),
-        BackendKind::Unknown => TextureTimeCapabilities::unsupported(BackendKind::Unknown),
-        _ => TextureTimeCapabilities::unsupported(backend),
-    }
 }
 
 #[cfg(test)]
