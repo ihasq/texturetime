@@ -80,3 +80,38 @@ NotImplemented for actual resource construction
 
 A successful HAL access probe does not mean texture sharing is implemented.
 It only means the versioned adapter can reach the matching internal wgpu-hal device.
+
+## Phase 4 dry-run flow
+
+```text
+SharedTextureDescriptor
+  |
+  v
+validate()
+  |
+  v
+BackendKind + PlatformKind
+  |
+  v
+InteropPlan
+  |
+  v
+TextureTimeFormat / Usage mapping
+  |
+  v
+Wgpu29TextureDescriptorPlan
+  |
+  v
+HAL access probe
+  |
+  v
+Wgpu29BuildPlan
+```
+
+Wgpu29BuildPlan does not own GPU resources.
+A successful Wgpu29BuildPlan does not mean shared texture construction is implemented.
+
+SharedTextureBuilder remains a future façade for actual construction.
+In Phase 4, versioned adapter crates expose dry-run planning APIs.
+Future construction can use those plans before entering backend-specific native
+resource creation.

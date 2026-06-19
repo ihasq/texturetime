@@ -7,7 +7,9 @@
 //! HAL resources.
 
 use texturetime_core::{
-    capabilities_for_backend, BackendKind, TextureTimeCapabilities, TextureTimeError, WgpuAdapter,
+    capabilities_for_backend, plan_interop, BackendKind, InteropPlan, PlatformKind,
+    SharedTextureDescriptor, TextureTimeCapabilities, TextureTimeError, TextureTimeFormat,
+    TextureTimeUsage, WgpuAdapter,
 };
 
 /// Result of probing access to the internal wgpu-hal device.
@@ -23,7 +25,60 @@ pub struct HalAccessReport {
 #[derive(Debug, Clone, Copy)]
 pub struct Wgpu29Adapter<'a> {
     device: &'a wgpu::Device,
-    backend_kind: BackendKind,
+    backend: BackendKind,
+}
+
+/// Owned dry-run descriptor plan for a wgpu 29 texture.
+///
+/// This is not a `wgpu::Texture` and does not allocate GPU resources.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wgpu29TextureDescriptorPlan {
+    /// Planned texture size.
+    pub size: wgpu::Extent3d,
+    /// Planned mip level count.
+    pub mip_level_count: u32,
+    /// Planned sample count.
+    pub sample_count: u32,
+    /// Planned texture dimension.
+    pub dimension: wgpu::TextureDimension,
+    /// Planned wgpu texture format.
+    pub format: wgpu::TextureFormat,
+    /// Planned wgpu texture usages.
+    pub usage: wgpu::TextureUsages,
+}
+
+impl Wgpu29TextureDescriptorPlan {
+    /// Creates a borrowed wgpu texture descriptor from this owned plan.
+    ///
+    /// This only creates a descriptor value. It does not create a texture.
+    pub fn as_wgpu_descriptor<'a>(&'a self, label: Option<&'a str>) -> wgpu::TextureDescriptor<'a> {
+        wgpu::TextureDescriptor {
+            label,
+            size: self.size,
+            mip_level_count: self.mip_level_count,
+            sample_count: self.sample_count,
+            dimension: self.dimension,
+            format: self.format,
+            usage: self.usage,
+            view_formats: &[],
+        }
+    }
+}
+
+/// Dry-run build plan for a shared texture on wgpu 29.
+///
+/// This does not own GPU resources and does not imply that shared texture
+/// construction is implemented.
+#[derive(Debug, Clone)]
+pub struct Wgpu29BuildPlan {
+    /// Validated texturetime descriptor.
+    pub descriptor: SharedTextureDescriptor,
+    /// Planned backend/platform interop path.
+    pub interop: InteropPlan,
+    /// Planned wgpu texture descriptor fields.
+    pub texture: Wgpu29TextureDescriptorPlan,
+    /// HAL access probe result used for this plan.
+    pub hal: HalAccessReport,
 }
 
 impl<'a> Wgpu29Adapter<'a> {
@@ -33,15 +88,23 @@ impl<'a> Wgpu29Adapter<'a> {
     pub fn new(device: &'a wgpu::Device) -> Self {
         Self {
             device,
-            backend_kind: BackendKind::Unknown,
+            backend: BackendKind::Unknown,
         }
     }
 
     /// Creates an adapter boundary from a wgpu 29 device and adapter info.
     pub fn with_adapter_info(device: &'a wgpu::Device, adapter_info: &wgpu::AdapterInfo) -> Self {
+        Self::from_device_and_adapter_info(device, adapter_info)
+    }
+
+    /// Creates an adapter boundary from a wgpu 29 device and adapter info.
+    pub fn from_device_and_adapter_info(
+        device: &'a wgpu::Device,
+        adapter_info: &wgpu::AdapterInfo,
+    ) -> Self {
         Self {
             device,
-            backend_kind: detect_backend_kind(adapter_info),
+            backend: detect_backend_kind(adapter_info),
         }
     }
 
@@ -50,31 +113,52 @@ impl<'a> Wgpu29Adapter<'a> {
         self.device
     }
 
+    /// Returns the detected texturetime backend kind.
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend
+    }
+
     /// Probes whether this adapter can reach the matching internal HAL device.
     ///
     /// This does not store the HAL guard and does not imply that texture sharing
     /// is implemented.
     pub fn probe_hal_access(&self) -> Result<HalAccessReport, TextureTimeError> {
-        let available = match self.backend_kind {
+        let available = match self.backend {
             BackendKind::Vulkan => self.probe_vulkan_hal_device(),
             BackendKind::Metal => self.probe_metal_hal_device(),
             BackendKind::Dx12 => self.probe_dx12_hal_device(),
             BackendKind::Unknown => {
                 return Err(TextureTimeError::HalAccessUnavailable {
-                    backend: self.backend_kind,
+                    backend: self.backend,
                 });
             }
             _ => {
                 return Err(TextureTimeError::HalAccessUnavailable {
-                    backend: self.backend_kind,
+                    backend: self.backend,
                 });
             }
         };
 
         Ok(HalAccessReport {
-            backend: self.backend_kind,
+            backend: self.backend,
             available,
         })
+    }
+
+    /// Creates a dry-run build plan for a shared texture.
+    ///
+    /// This method validates descriptors, selects the planned interop path,
+    /// maps wgpu 29 descriptor fields, and probes HAL access. It does not create
+    /// GPU resources.
+    pub fn plan_shared_texture(
+        &self,
+        desc: &SharedTextureDescriptor,
+        platform: PlatformKind,
+    ) -> Result<Wgpu29BuildPlan, TextureTimeError> {
+        let _planned = plan_interop_and_texture(desc, self.backend, platform)?;
+        let hal = self.probe_hal_access()?;
+
+        plan_shared_texture_from_parts(desc, self.backend, platform, hal)
     }
 
     fn probe_vulkan_hal_device(&self) -> bool {
@@ -125,12 +209,104 @@ impl WgpuAdapter for Wgpu29Adapter<'_> {
     type Texture = wgpu::Texture;
 
     fn backend_kind(&self) -> BackendKind {
-        self.backend_kind
+        self.backend
     }
 
     fn capabilities(&self) -> TextureTimeCapabilities {
-        capabilities_for_backend(self.backend_kind)
+        capabilities_for_backend(self.backend)
     }
+}
+
+/// Maps texturetime formats to wgpu 29 texture formats.
+pub fn map_texture_format(format: TextureTimeFormat) -> wgpu::TextureFormat {
+    match format {
+        TextureTimeFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        TextureTimeFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+    }
+}
+
+/// Maps texturetime usage to wgpu 29 texture usages.
+pub fn map_texture_usage(usage: TextureTimeUsage) -> wgpu::TextureUsages {
+    match usage {
+        TextureTimeUsage::SampledByWgpu | TextureTimeUsage::RenderedByGlThenSampledByWgpu => {
+            wgpu::TextureUsages::TEXTURE_BINDING
+        }
+    }
+}
+
+/// Creates the wgpu 29 texture descriptor plan for a validated descriptor.
+pub fn plan_wgpu_texture_descriptor(
+    desc: &SharedTextureDescriptor,
+) -> Result<Wgpu29TextureDescriptorPlan, TextureTimeError> {
+    desc.validate()?;
+
+    Ok(texture_descriptor_plan_from_validated(desc))
+}
+
+fn texture_descriptor_plan_from_validated(
+    desc: &SharedTextureDescriptor,
+) -> Wgpu29TextureDescriptorPlan {
+    Wgpu29TextureDescriptorPlan {
+        size: wgpu::Extent3d {
+            width: desc.width,
+            height: desc.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: map_texture_format(desc.format),
+        usage: map_texture_usage(desc.usage),
+    }
+}
+
+fn plan_interop_and_texture(
+    desc: &SharedTextureDescriptor,
+    backend: BackendKind,
+    platform: PlatformKind,
+) -> Result<(InteropPlan, Wgpu29TextureDescriptorPlan), TextureTimeError> {
+    desc.validate()?;
+    let interop = plan_interop(backend, platform)?;
+    let texture = texture_descriptor_plan_from_validated(desc);
+
+    Ok((interop, texture))
+}
+
+pub(crate) fn plan_shared_texture_from_parts(
+    desc: &SharedTextureDescriptor,
+    backend: BackendKind,
+    platform: PlatformKind,
+    hal: HalAccessReport,
+) -> Result<Wgpu29BuildPlan, TextureTimeError> {
+    let (interop, texture) = plan_interop_and_texture(desc, backend, platform)?;
+
+    build_plan_from_mapped_parts(desc, backend, interop, texture, hal)
+}
+
+fn build_plan_from_mapped_parts(
+    desc: &SharedTextureDescriptor,
+    backend: BackendKind,
+    interop: InteropPlan,
+    texture: Wgpu29TextureDescriptorPlan,
+    hal: HalAccessReport,
+) -> Result<Wgpu29BuildPlan, TextureTimeError> {
+    if hal.backend != backend {
+        return Err(TextureTimeError::BackendMismatch {
+            expected: backend,
+            actual: hal.backend,
+        });
+    }
+
+    if !hal.available {
+        return Err(TextureTimeError::HalAccessUnavailable { backend });
+    }
+
+    Ok(Wgpu29BuildPlan {
+        descriptor: desc.clone(),
+        interop,
+        texture,
+        hal,
+    })
 }
 
 /// Converts a wgpu 29 adapter's backend into texturetime's backend kind.
@@ -173,6 +349,19 @@ mod tests {
             subgroup_max_size: wgpu::MAXIMUM_SUBGROUP_MAX_SIZE,
             transient_saves_memory: false,
         }
+    }
+
+    fn shared_descriptor() -> SharedTextureDescriptor {
+        SharedTextureDescriptor::new(
+            320,
+            240,
+            TextureTimeFormat::Rgba8Unorm,
+            TextureTimeUsage::RenderedByGlThenSampledByWgpu,
+        )
+    }
+
+    fn hal_report(backend: BackendKind, available: bool) -> HalAccessReport {
+        HalAccessReport { backend, available }
     }
 
     #[test]
@@ -238,5 +427,198 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn maps_rgba8_unorm() {
+        assert_eq!(
+            map_texture_format(TextureTimeFormat::Rgba8Unorm),
+            wgpu::TextureFormat::Rgba8Unorm
+        );
+    }
+
+    #[test]
+    fn maps_bgra8_unorm() {
+        assert_eq!(
+            map_texture_format(TextureTimeFormat::Bgra8Unorm),
+            wgpu::TextureFormat::Bgra8Unorm
+        );
+    }
+
+    #[test]
+    fn usage_sampled_by_wgpu_is_texture_binding_only() {
+        let usage = map_texture_usage(TextureTimeUsage::SampledByWgpu);
+
+        assert_eq!(usage, wgpu::TextureUsages::TEXTURE_BINDING);
+        assert!(!usage.contains(wgpu::TextureUsages::COPY_SRC));
+        assert!(!usage.contains(wgpu::TextureUsages::COPY_DST));
+        assert!(!usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
+    }
+
+    #[test]
+    fn usage_rendered_by_gl_then_sampled_by_wgpu_is_texture_binding_only() {
+        let usage = map_texture_usage(TextureTimeUsage::RenderedByGlThenSampledByWgpu);
+
+        assert_eq!(usage, wgpu::TextureUsages::TEXTURE_BINDING);
+        assert!(!usage.contains(wgpu::TextureUsages::COPY_SRC));
+        assert!(!usage.contains(wgpu::TextureUsages::COPY_DST));
+        assert!(!usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
+    }
+
+    #[test]
+    fn descriptor_plan_uses_fixed_phase_4_texture_shape() {
+        let plan = plan_wgpu_texture_descriptor(&shared_descriptor()).unwrap();
+
+        assert_eq!(
+            plan.size,
+            wgpu::Extent3d {
+                width: 320,
+                height: 240,
+                depth_or_array_layers: 1,
+            }
+        );
+        assert_eq!(plan.mip_level_count, 1);
+        assert_eq!(plan.sample_count, 1);
+        assert_eq!(plan.dimension, wgpu::TextureDimension::D2);
+        assert_eq!(plan.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(plan.usage, wgpu::TextureUsages::TEXTURE_BINDING);
+    }
+
+    #[test]
+    fn descriptor_plan_can_create_borrowed_wgpu_descriptor() {
+        let plan = plan_wgpu_texture_descriptor(&shared_descriptor()).unwrap();
+        let descriptor = plan.as_wgpu_descriptor(Some("dry-run"));
+
+        assert_eq!(descriptor.label, Some("dry-run"));
+        assert_eq!(descriptor.view_formats, &[]);
+        assert_eq!(descriptor.size.width, 320);
+    }
+
+    #[test]
+    fn dry_run_validation_happens_before_backend_planning() {
+        let mut desc = shared_descriptor();
+        desc.width = 0;
+
+        let error = plan_shared_texture_from_parts(
+            &desc,
+            BackendKind::Unknown,
+            PlatformKind::Unknown,
+            hal_report(BackendKind::Unknown, false),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidDescriptor { reason }
+                if reason == "width must be greater than zero"
+        ));
+    }
+
+    #[test]
+    fn linux_vulkan_plan_maps_to_external_memory_fd() {
+        let plan = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Vulkan,
+            PlatformKind::Linux,
+            hal_report(BackendKind::Vulkan, true),
+        )
+        .unwrap();
+
+        assert_eq!(
+            plan.interop.path,
+            texturetime_core::InteropPath::VulkanExternalMemoryFd
+        );
+        assert_eq!(plan.texture.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(!plan.interop.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn dx12_windows_plan_maps_to_d3d11_shared_handle() {
+        let plan = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Dx12,
+            PlatformKind::Windows,
+            hal_report(BackendKind::Dx12, true),
+        )
+        .unwrap();
+
+        assert_eq!(
+            plan.interop.path,
+            texturetime_core::InteropPath::Dx12D3D11SharedHandle
+        );
+        assert!(!plan.interop.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn metal_macos_plan_maps_to_iosurface() {
+        let plan = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            hal_report(BackendKind::Metal, true),
+        )
+        .unwrap();
+
+        assert_eq!(
+            plan.interop.path,
+            texturetime_core::InteropPath::MetalIoSurface
+        );
+        assert!(!plan.interop.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn unsupported_backend_has_no_dry_run_plan() {
+        let error = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Unknown,
+            PlatformKind::Linux,
+            hal_report(BackendKind::Unknown, true),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InteropPlanUnavailable {
+                backend: BackendKind::Unknown,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn hal_unavailable_fails_without_fallback() {
+        let error = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Vulkan,
+            PlatformKind::Linux,
+            hal_report(BackendKind::Vulkan, false),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::HalAccessUnavailable {
+                backend: BackendKind::Vulkan
+            }
+        ));
+    }
+
+    #[test]
+    fn hal_backend_mismatch_fails() {
+        let error = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Vulkan,
+            PlatformKind::Linux,
+            hal_report(BackendKind::Metal, true),
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::BackendMismatch {
+                expected: BackendKind::Vulkan,
+                actual: BackendKind::Metal
+            }
+        ));
     }
 }

@@ -29,6 +29,25 @@ resource sharing is implemented.
 8. No CPU fallback
    Unsupported interop paths must fail instead of silently falling back to CPU readback.
 
+## Descriptor consistency
+
+Descriptor consistency requires:
+
+- same width and height
+- 2D texture dimension
+- one array layer unless explicitly extended later
+- one mip level unless explicitly extended later
+- sample_count = 1
+- format mapping must match native allocation format
+- wgpu usage must match the operations texturetime performs
+
+Phase 4 dry-run plans fix the wgpu descriptor shape to:
+
+- dimension = D2
+- depth_or_array_layers = 1
+- mip_level_count = 1
+- sample_count = 1
+
 Phase 3 only probes whether a versioned adapter can reach the matching internal
 wgpu-hal device. A successful probe does not prove that texture sharing is
 implemented or safe to perform.

@@ -56,6 +56,10 @@ Unsafe native interop invariants are documented in [docs/safety.md](docs/safety.
 Phase 3 defines the boundaries and probes needed before backend-specific
 resource sharing can be implemented.
 
+Phase 4 adds dry-run planning only in versioned adapter crates. It maps
+`SharedTextureDescriptor` into planned wgpu descriptor fields and an interop
+plan, but it does not create GPU resources.
+
 ## Phase 1
 
 Phase 1 defines the API contract and pure Rust types only. It intentionally does
