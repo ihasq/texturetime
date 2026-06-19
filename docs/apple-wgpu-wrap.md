@@ -221,3 +221,25 @@ It does not expose any wgpu or GL objects publicly.
 
 This is correctness-first and not optimized.
 Pipeline and binding package caching are future work.
+
+## Phase 23 Private Surface Frame Present
+
+Phase 23 connects the private Apple frame pipeline to a caller-provided,
+already-configured wgpu Surface.
+
+The private helper:
+
+1. acquires the current SurfaceTexture
+2. creates a private output TextureView
+3. runs the private Apple frame pipeline into that view
+4. waits for submission completion through the existing private pipeline
+5. presents the SurfaceTexture
+
+It does not create a Surface.
+It does not configure a Surface.
+It does not create or own a window.
+It does not expose SurfaceTexture or wgpu objects publicly.
+
+If frame pipeline execution fails after surface acquisition, the frame is not
+presented. The acquired SurfaceTexture is dropped without present, and the
+resource state follows the private frame pipeline failure semantics.

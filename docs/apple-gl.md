@@ -215,3 +215,14 @@ GL_READ_FRAMEBUFFER.
 No arbitrary source framebuffer id or texture id is imported by texturetime.
 Surface acquisition, surface present, public SharedTexture construction, and
 CPU readback remain out of scope.
+
+## Private surface frame output
+
+Phase 23 does not change GL behavior.
+The GL producer source is still the caller-bound GL_READ_FRAMEBUFFER.
+The new surface helper only provides a wgpu output target for the private frame
+pipeline.
+
+The helper receives a caller-owned, already-configured wgpu Surface and Queue.
+It does not import a GL source object, configure a surface, create a window, or
+change the GL producer contract.

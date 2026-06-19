@@ -245,3 +245,15 @@ access. Timeouts must not be converted to Clean.
 
 Frame orchestration still does not make private handles public.
 It is an internal composition of backend-private operations.
+
+## surface frame invariant
+
+Surface presentation may only happen after the private frame pipeline has
+submitted and completed rendering into the acquired SurfaceTexture's view.
+
+A failed frame after surface acquisition must not be presented.
+Dropping the acquired SurfaceTexture without present is the failure path.
+
+texturetime does not own or configure the Surface in Phase 23.
+The caller remains responsible for surface creation, configuration, resize
+handling, and device/queue ownership.

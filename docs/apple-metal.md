@@ -95,6 +95,13 @@ blit, GL-to-wgpu synchronization, binding package, pipeline package, and
 submission helpers for one frame. It does not add new GPU primitives, acquire
 surfaces, present, or expose public wgpu accessors.
 
+Phase 23 adds private surface acquisition and present described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md). It draws the private Apple frame
+pipeline into a caller-owned, already-configured SurfaceTexture and presents
+only after the private submission has completed. It does not create windows,
+create surfaces, configure surfaces, read back pixels, or expose public wgpu
+accessors.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -113,8 +120,9 @@ Construction step state:
 14. Private render pass encoding into caller-provided output view - implemented internally
 15. Private command submission and blocking completion - implemented internally
 16. Private Apple frame orchestration - implemented internally
-17. Surface acquisition / present integration - future
-18. Public SharedTexture API - future
+17. Private surface acquisition and present - implemented internally
+18. Tao / window integration - future
+19. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

@@ -112,6 +112,12 @@ It must not introduce new raw handle exposure or bypass per-stage validation.
 
 Frame orchestration is separate from surface acquisition and presentation.
 
+Backend-private surface frame helpers may acquire and present a caller-provided
+already-configured Surface, but they must not create windows, configure
+surfaces, or expose surface textures publicly.
+
+Surface integration is separate from public SharedTexture construction.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

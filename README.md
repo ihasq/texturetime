@@ -61,6 +61,9 @@ Apple wgpu wrapping preflight is documented in
 [docs/apple-wgpu-wrap.md](docs/apple-wgpu-wrap.md).
 Apple GL write target planning and private macOS target creation are documented in
 [docs/apple-gl.md](docs/apple-gl.md).
+The macOS Apple path currently has private internal plumbing through surface
+presentation, but the public `SharedTexture` API is still not implemented; this
+is not public API yet.
 Phase 3 defines the boundaries and probes needed before backend-specific
 resource sharing can be implemented.
 

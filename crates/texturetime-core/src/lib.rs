@@ -867,6 +867,71 @@ impl FramePipelineReadinessReport {
     }
 }
 
+/// Whether backend-private surface frame presentation can start.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SurfaceFrameReadiness {
+    /// All preflight requirements for private surface frame presentation are met.
+    Ready,
+    /// One or more surface frame presentation requirements are not yet met.
+    NotReady,
+}
+
+/// Backend-neutral report for private surface frame preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceFrameReadinessReport {
+    /// Overall readiness after evaluating surface frame inputs.
+    pub readiness: SurfaceFrameReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Platform being evaluated.
+    pub platform: PlatformKind,
+    /// Whether the private frame pipeline can run.
+    pub frame_pipeline_ready: bool,
+    /// Whether a caller-provided, already-configured surface is available.
+    pub surface_provided: bool,
+    /// Whether a caller-provided queue is available.
+    pub queue_provided: bool,
+    /// Format of the caller-configured surface.
+    pub surface_format: TextureTimeFormat,
+    /// Whether the backend plans to create an output view from the acquired frame.
+    pub output_view_created: bool,
+    /// Whether presentation is planned after successful frame completion.
+    pub present_planned: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl SurfaceFrameReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: SurfaceFrameReadiness,
+        backend: BackendKind,
+        platform: PlatformKind,
+        frame_pipeline_ready: bool,
+        surface_provided: bool,
+        queue_provided: bool,
+        surface_format: TextureTimeFormat,
+        output_view_created: bool,
+        present_planned: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            platform,
+            frame_pipeline_ready,
+            surface_provided,
+            queue_provided,
+            surface_format,
+            output_view_created,
+            present_planned,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// Filter mode used by backend-private wgpu sampler plans.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1084,6 +1149,42 @@ impl FramePipelineConfig {
             })?;
         self.gl_to_wgpu_sync_wait.validate()?;
         self.wgpu_submission_wait.validate()?;
+        Ok(())
+    }
+}
+
+/// Backend-neutral configuration for one private surface frame run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SurfaceFrameConfig {
+    /// Private frame pipeline configuration.
+    pub frame: FramePipelineConfig,
+    /// Caller-configured surface format.
+    pub surface_format: TextureTimeFormat,
+}
+
+impl SurfaceFrameConfig {
+    /// Creates a private surface frame config.
+    pub const fn new(frame: FramePipelineConfig, surface_format: TextureTimeFormat) -> Self {
+        Self {
+            frame,
+            surface_format,
+        }
+    }
+
+    /// Validates surface-frame configuration that does not depend on backend
+    /// private objects.
+    pub fn validate(&self) -> Result<(), TextureTimeError> {
+        self.frame
+            .validate()
+            .map_err(|_| TextureTimeError::InvalidSurfaceFrameConfig {
+                reason: "surface frame contains invalid private frame configuration",
+            })?;
+        if self.frame.output_format != self.surface_format {
+            return Err(TextureTimeError::InvalidSurfaceFrameConfig {
+                reason: "surface format must match frame output format",
+            });
+        }
+
         Ok(())
     }
 }
@@ -1318,6 +1419,69 @@ impl FramePipelineOutcome {
             gl_write_outcome,
             gl_to_wgpu_sync_outcome,
             wgpu_submission_outcome,
+            final_sync_state,
+            final_access_state,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of one backend-private surface frame run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SurfaceFrameOutcome {
+    /// Backend used by the surface frame helper.
+    pub backend: BackendKind,
+    /// Platform used by the surface frame helper.
+    pub platform: PlatformKind,
+    /// Whether the helper acquired a surface texture.
+    pub acquired_surface_texture: bool,
+    /// Whether the private frame pipeline encoded, submitted, and completed.
+    pub encoded_and_submitted_frame: bool,
+    /// Whether the private frame pipeline waited for submission completion.
+    pub waited_for_completion: bool,
+    /// Whether the acquired surface texture was presented.
+    pub presented: bool,
+    /// Outcome from the private frame pipeline, when it completed.
+    pub frame_outcome: Option<FramePipelineOutcome>,
+    /// Final cross-API synchronization state after the run.
+    pub final_sync_state: CrossApiSyncState,
+    /// Final CPU-side access state after the run.
+    pub final_access_state: AccessState,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl SurfaceFrameOutcome {
+    /// Successful Phase 23 private Apple surface frame outcome.
+    pub const fn completed_macos_metal(frame_outcome: FramePipelineOutcome) -> Self {
+        Self {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            acquired_surface_texture: true,
+            encoded_and_submitted_frame: true,
+            waited_for_completion: true,
+            presented: true,
+            frame_outcome: Some(frame_outcome),
+            final_sync_state: CrossApiSyncState::Clean,
+            final_access_state: AccessState::Idle,
+            supports_cpu_fallback: false,
+        }
+    }
+
+    /// Failed private Apple surface frame outcome for diagnostics and tests.
+    pub const fn failed_macos_metal_after_acquisition(
+        frame_outcome: Option<FramePipelineOutcome>,
+        final_sync_state: CrossApiSyncState,
+        final_access_state: AccessState,
+    ) -> Self {
+        Self {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            acquired_surface_texture: true,
+            encoded_and_submitted_frame: false,
+            waited_for_completion: false,
+            presented: false,
+            frame_outcome,
             final_sync_state,
             final_access_state,
             supports_cpu_fallback: false,
@@ -1955,6 +2119,24 @@ pub enum TextureTimeError {
     },
     /// Backend-private frame orchestration configuration is invalid.
     InvalidFramePipelineConfig { reason: &'static str },
+    /// Backend-private surface frame presentation cannot start.
+    SurfaceFrameUnavailable {
+        backend: BackendKind,
+        platform: PlatformKind,
+        reason: &'static str,
+    },
+    /// Backend-private surface texture acquisition failed.
+    SurfaceFrameAcquisitionFailed {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Backend-private surface presentation failed.
+    SurfaceFramePresentFailed {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Backend-private surface frame configuration is invalid.
+    InvalidSurfaceFrameConfig { reason: &'static str },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -2324,6 +2506,31 @@ impl fmt::Display for TextureTimeError {
             Self::InvalidFramePipelineConfig { reason } => {
                 write!(f, "invalid frame pipeline config: {reason}")
             }
+            Self::SurfaceFrameUnavailable {
+                backend,
+                platform,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "surface frame unavailable for backend {backend:?} on platform {platform:?}: {reason}"
+                )
+            }
+            Self::SurfaceFrameAcquisitionFailed { backend, reason } => {
+                write!(
+                    f,
+                    "surface frame acquisition failed for backend {backend:?}: {reason}"
+                )
+            }
+            Self::SurfaceFramePresentFailed { backend, reason } => {
+                write!(
+                    f,
+                    "surface frame present failed for backend {backend:?}: {reason}"
+                )
+            }
+            Self::InvalidSurfaceFrameConfig { reason } => {
+                write!(f, "invalid surface frame config: {reason}")
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -2626,6 +2833,32 @@ mod tests {
     }
 
     #[test]
+    fn surface_frame_readiness_report_does_not_enable_cpu_fallback() {
+        let report = SurfaceFrameReadinessReport::new(
+            SurfaceFrameReadiness::Ready,
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            true,
+            true,
+            true,
+            TextureTimeFormat::Bgra8Unorm,
+            true,
+            true,
+        );
+
+        assert_eq!(SurfaceFrameReadiness::Ready, SurfaceFrameReadiness::Ready);
+        assert_eq!(report.readiness, SurfaceFrameReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.platform, PlatformKind::MacOS);
+        assert!(report.frame_pipeline_ready);
+        assert!(report.surface_provided);
+        assert!(report.queue_provided);
+        assert!(report.output_view_created);
+        assert!(report.present_planned);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
     fn frame_pipeline_config_uses_conservative_defaults_and_validates() {
         let config =
             FramePipelineConfig::new(GlRect::new(0, 0, 64, 32), TextureTimeFormat::Bgra8Unorm);
@@ -2665,6 +2898,38 @@ mod tests {
         assert!(matches!(
             zero_submission_timeout.validate().unwrap_err(),
             TextureTimeError::InvalidWgpuSubmissionConfig { .. }
+        ));
+    }
+
+    #[test]
+    fn surface_frame_config_wraps_frame_config_and_validates_format() {
+        let frame =
+            FramePipelineConfig::new(GlRect::new(0, 0, 64, 32), TextureTimeFormat::Bgra8Unorm);
+        let config = SurfaceFrameConfig::new(frame, TextureTimeFormat::Bgra8Unorm);
+
+        assert_eq!(config.frame, frame);
+        assert_eq!(config.surface_format, TextureTimeFormat::Bgra8Unorm);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn surface_frame_config_rejects_invalid_frame_or_format_mismatch() {
+        let invalid_frame =
+            FramePipelineConfig::new(GlRect::new(0, 0, 0, 32), TextureTimeFormat::Bgra8Unorm);
+        let invalid_config = SurfaceFrameConfig::new(invalid_frame, TextureTimeFormat::Bgra8Unorm);
+        assert!(matches!(
+            invalid_config.validate().unwrap_err(),
+            TextureTimeError::InvalidSurfaceFrameConfig { reason }
+                if reason.contains("invalid private frame")
+        ));
+
+        let frame =
+            FramePipelineConfig::new(GlRect::new(0, 0, 64, 32), TextureTimeFormat::Bgra8Unorm);
+        let mismatch = SurfaceFrameConfig::new(frame, TextureTimeFormat::Rgba8Unorm);
+        assert!(matches!(
+            mismatch.validate().unwrap_err(),
+            TextureTimeError::InvalidSurfaceFrameConfig { reason }
+                if reason.contains("must match")
         ));
     }
 
@@ -2783,6 +3048,47 @@ mod tests {
         assert_eq!(
             outcome.final_sync_state,
             CrossApiSyncState::WgpuReadPendingGlSync
+        );
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn surface_frame_success_outcome_records_presented_clean_idle() {
+        let gl_write = GlWriteOutcome::full_surface_pending_wgpu_sync();
+        let sync = CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+            CrossApiSyncState::GlWritePendingWgpuSync,
+        );
+        let submission =
+            WgpuCommandSubmissionOutcome::blocking_device_poll_success(CrossApiSyncState::Clean);
+        let frame_outcome = FramePipelineOutcome::completed_macos_metal(gl_write, sync, submission);
+        let outcome = SurfaceFrameOutcome::completed_macos_metal(frame_outcome.clone());
+
+        assert!(outcome.acquired_surface_texture);
+        assert!(outcome.encoded_and_submitted_frame);
+        assert!(outcome.waited_for_completion);
+        assert!(outcome.presented);
+        assert_eq!(outcome.frame_outcome, Some(frame_outcome));
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn surface_frame_failed_after_acquisition_is_not_presented() {
+        let outcome = SurfaceFrameOutcome::failed_macos_metal_after_acquisition(
+            None,
+            CrossApiSyncState::GlWritePendingWgpuSync,
+            AccessState::Idle,
+        );
+
+        assert!(outcome.acquired_surface_texture);
+        assert!(!outcome.encoded_and_submitted_frame);
+        assert!(!outcome.waited_for_completion);
+        assert!(!outcome.presented);
+        assert_eq!(
+            outcome.final_sync_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
         );
         assert_eq!(outcome.final_access_state, AccessState::Idle);
         assert!(!outcome.supports_cpu_fallback);
@@ -3504,6 +3810,32 @@ mod tests {
         assert!(failed.to_string().contains("GlToWgpuSynchronization"));
         assert!(failed.to_string().contains("GL fence wait timed out"));
         assert!(invalid.to_string().contains("frame pipeline config"));
+    }
+
+    #[test]
+    fn surface_frame_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::SurfaceFrameUnavailable {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            reason: "surface is missing",
+        };
+        let acquisition = TextureTimeError::SurfaceFrameAcquisitionFailed {
+            backend: BackendKind::Metal,
+            reason: "outdated surface",
+        };
+        let present = TextureTimeError::SurfaceFramePresentFailed {
+            backend: BackendKind::Metal,
+            reason: "present failed",
+        };
+        let invalid = TextureTimeError::InvalidSurfaceFrameConfig {
+            reason: "surface format mismatch",
+        };
+
+        assert!(unavailable.to_string().contains("surface frame"));
+        assert!(unavailable.to_string().contains("surface is missing"));
+        assert!(acquisition.to_string().contains("outdated surface"));
+        assert!(present.to_string().contains("present failed"));
+        assert!(invalid.to_string().contains("surface frame config"));
     }
 
     #[test]

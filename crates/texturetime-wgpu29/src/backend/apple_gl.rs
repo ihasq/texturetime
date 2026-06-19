@@ -10,7 +10,8 @@ use texturetime_core::{
     FramePipelineConfig, FramePipelineOutcome, FramePipelineReadiness,
     FramePipelineReadinessReport, FramePipelineStage, GlBlitFilter, GlRect, GlWriteOutcome,
     GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath, PlatformKind,
-    ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
+    ResourceInitialization, ResourceLifecycle, ResourceOwnership, SurfaceFrameConfig,
+    SurfaceFrameOutcome, SurfaceFrameReadiness, SurfaceFrameReadinessReport, TextureTimeError,
     TextureTimeFormat, WgpuCommandSubmissionOutcome, WgpuCommandSubmissionReadiness,
     WgpuCommandSubmissionReadinessReport, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness,
     WgpuReadLeaseReadinessReport, WgpuReadPermit, WgpuRenderOutputLoadPolicy,
@@ -419,6 +420,38 @@ impl AppleFramePipelineState {
             can_submit_wgpu_commands: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleSurfaceFrameState {
+    frame_pipeline_ready: bool,
+    surface_provided: bool,
+    queue_provided: bool,
+    surface_format: TextureTimeFormat,
+    output_view_created: bool,
+    present_planned: bool,
+}
+
+impl AppleSurfaceFrameState {
+    fn ready() -> Self {
+        Self {
+            frame_pipeline_ready: true,
+            surface_provided: true,
+            queue_provided: true,
+            surface_format: TextureTimeFormat::Bgra8Unorm,
+            output_view_created: true,
+            present_planned: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AppleSurfaceFrameAcquisitionFailure {
+    Timeout,
+    Occluded,
+    Outdated,
+    Lost,
+    Validation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1239,6 +1272,103 @@ fn validate_frame_pipeline_config(config: FramePipelineConfig) -> Result<(), Tex
             reason: "frame pipeline output format is not supported",
         }
     })
+}
+
+fn evaluate_apple_surface_frame_readiness_from_state(
+    state: AppleSurfaceFrameState,
+) -> SurfaceFrameReadinessReport {
+    let surface_format_supported =
+        validate_sampling_render_target_format(state.surface_format).is_ok();
+    let ready = state.frame_pipeline_ready
+        && state.surface_provided
+        && state.queue_provided
+        && surface_format_supported
+        && state.output_view_created
+        && state.present_planned;
+    let readiness = if ready {
+        SurfaceFrameReadiness::Ready
+    } else {
+        SurfaceFrameReadiness::NotReady
+    };
+
+    SurfaceFrameReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        PlatformKind::MacOS,
+        state.frame_pipeline_ready,
+        state.surface_provided,
+        state.queue_provided,
+        state.surface_format,
+        state.output_view_created,
+        state.present_planned,
+    )
+}
+
+fn validate_apple_surface_frame_readiness_report(
+    report: &SurfaceFrameReadinessReport,
+) -> Result<(), TextureTimeError> {
+    if report.readiness != SurfaceFrameReadiness::Ready {
+        return Err(TextureTimeError::SurfaceFrameUnavailable {
+            backend: report.backend,
+            platform: report.platform,
+            reason: "private Apple surface frame requires Ready preflight",
+        });
+    }
+
+    if report.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private Apple surface frame must not enable CPU fallback",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_surface_frame_config(config: SurfaceFrameConfig) -> Result<(), TextureTimeError> {
+    config.validate()?;
+    validate_frame_pipeline_config(config.frame).map_err(|_| {
+        TextureTimeError::InvalidSurfaceFrameConfig {
+            reason: "surface frame contains invalid private frame configuration",
+        }
+    })?;
+    validate_sampling_render_target_format(config.surface_format).map_err(|_| {
+        TextureTimeError::InvalidSurfaceFrameConfig {
+            reason: "surface frame format is not supported",
+        }
+    })
+}
+
+fn map_surface_frame_acquisition_failure(
+    failure: AppleSurfaceFrameAcquisitionFailure,
+) -> TextureTimeError {
+    let reason = match failure {
+        AppleSurfaceFrameAcquisitionFailure::Timeout => "timeout",
+        AppleSurfaceFrameAcquisitionFailure::Occluded => "occluded surface",
+        AppleSurfaceFrameAcquisitionFailure::Outdated => "outdated surface",
+        AppleSurfaceFrameAcquisitionFailure::Lost => "lost surface",
+        AppleSurfaceFrameAcquisitionFailure::Validation => "surface validation error",
+    };
+
+    TextureTimeError::SurfaceFrameAcquisitionFailed {
+        backend: BackendKind::Metal,
+        reason,
+    }
+}
+
+fn successful_surface_frame_outcome(frame_outcome: FramePipelineOutcome) -> SurfaceFrameOutcome {
+    SurfaceFrameOutcome::completed_macos_metal(frame_outcome)
+}
+
+fn surface_frame_failure_after_acquisition_outcome(
+    frame_outcome: Option<FramePipelineOutcome>,
+    final_sync_state: CrossApiSyncState,
+    final_access_state: AccessState,
+) -> SurfaceFrameOutcome {
+    SurfaceFrameOutcome::failed_macos_metal_after_acquisition(
+        frame_outcome,
+        final_sync_state,
+        final_access_state,
+    )
 }
 
 fn frame_pipeline_stage_error(stage: FramePipelineStage, reason: &'static str) -> TextureTimeError {
@@ -2835,6 +2965,140 @@ pub(crate) fn run_private_macos_apple_frame_pipeline(
     ))
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn evaluate_private_macos_apple_surface_frame_readiness(
+    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+    config: SurfaceFrameConfig,
+    surface_provided: bool,
+    queue_provided: bool,
+    output_view_created: bool,
+    present_planned: bool,
+) -> SurfaceFrameReadinessReport {
+    let frame_report = evaluate_private_macos_apple_frame_pipeline_readiness(
+        target,
+        tracker,
+        output_view_created,
+        queue_provided,
+        true,
+    );
+    evaluate_apple_surface_frame_readiness_from_state(AppleSurfaceFrameState {
+        frame_pipeline_ready: frame_report.readiness == FramePipelineReadiness::Ready,
+        surface_provided,
+        queue_provided,
+        surface_format: config.surface_format,
+        output_view_created,
+        present_planned,
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn run_private_macos_apple_surface_frame(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    surface: &wgpu::Surface<'_>,
+    queue: &wgpu::Queue,
+    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+    config: SurfaceFrameConfig,
+) -> Result<SurfaceFrameOutcome, TextureTimeError> {
+    validate_surface_frame_config(config)?;
+    let frame_report =
+        evaluate_private_macos_apple_frame_pipeline_readiness(target, tracker, true, true, true);
+    validate_apple_frame_pipeline_readiness_report(&frame_report)?;
+    let surface_report =
+        evaluate_apple_surface_frame_readiness_from_state(AppleSurfaceFrameState {
+            frame_pipeline_ready: frame_report.readiness == FramePipelineReadiness::Ready,
+            surface_provided: true,
+            queue_provided: true,
+            surface_format: config.surface_format,
+            output_view_created: true,
+            present_planned: true,
+        });
+    validate_apple_surface_frame_readiness_report(&surface_report)?;
+
+    let surface_texture = match surface.get_current_texture() {
+        wgpu::CurrentSurfaceTexture::Success(surface_texture)
+        | wgpu::CurrentSurfaceTexture::Suboptimal(surface_texture) => surface_texture,
+        wgpu::CurrentSurfaceTexture::Timeout => {
+            return Err(map_surface_frame_acquisition_failure(
+                AppleSurfaceFrameAcquisitionFailure::Timeout,
+            ));
+        }
+        wgpu::CurrentSurfaceTexture::Occluded => {
+            return Err(map_surface_frame_acquisition_failure(
+                AppleSurfaceFrameAcquisitionFailure::Occluded,
+            ));
+        }
+        wgpu::CurrentSurfaceTexture::Outdated => {
+            return Err(map_surface_frame_acquisition_failure(
+                AppleSurfaceFrameAcquisitionFailure::Outdated,
+            ));
+        }
+        wgpu::CurrentSurfaceTexture::Lost => {
+            return Err(map_surface_frame_acquisition_failure(
+                AppleSurfaceFrameAcquisitionFailure::Lost,
+            ));
+        }
+        wgpu::CurrentSurfaceTexture::Validation => {
+            return Err(map_surface_frame_acquisition_failure(
+                AppleSurfaceFrameAcquisitionFailure::Validation,
+            ));
+        }
+    };
+    let output_view = surface_texture
+        .texture
+        .create_view(&wgpu::TextureViewDescriptor {
+            label: Some("texturetime private surface frame output view"),
+            ..Default::default()
+        });
+    let frame_outcome = match run_private_macos_apple_frame_pipeline(
+        adapter,
+        queue,
+        &output_view,
+        target,
+        tracker,
+        config.frame,
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            drop(output_view);
+            drop(surface_texture);
+            return Err(error);
+        }
+    };
+    if !frame_outcome.completed {
+        drop(output_view);
+        drop(surface_texture);
+        return Err(TextureTimeError::SurfaceFrameUnavailable {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            reason: "private Apple frame pipeline did not complete",
+        });
+    }
+    if frame_outcome.final_sync_state != CrossApiSyncState::Clean {
+        drop(output_view);
+        drop(surface_texture);
+        return Err(TextureTimeError::SurfaceFrameUnavailable {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            reason: "private Apple frame pipeline did not finish Clean",
+        });
+    }
+    if frame_outcome.final_access_state != AccessState::Idle {
+        drop(output_view);
+        drop(surface_texture);
+        return Err(TextureTimeError::SurfaceFrameUnavailable {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            reason: "private Apple frame pipeline did not release access",
+        });
+    }
+
+    drop(output_view);
+    surface_texture.present();
+    Ok(successful_surface_frame_outcome(frame_outcome))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4114,6 +4378,167 @@ mod tests {
     }
 
     #[test]
+    fn surface_frame_readiness_rejects_missing_surface() {
+        let mut state = AppleSurfaceFrameState::ready();
+        state.surface_provided = false;
+
+        let report = evaluate_apple_surface_frame_readiness_from_state(state);
+
+        assert_eq!(SurfaceFrameReadiness::Ready, SurfaceFrameReadiness::Ready);
+        assert_eq!(report.readiness, SurfaceFrameReadiness::NotReady);
+        assert!(!report.surface_provided);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn surface_frame_readiness_rejects_missing_queue() {
+        let mut state = AppleSurfaceFrameState::ready();
+        state.queue_provided = false;
+
+        let report = evaluate_apple_surface_frame_readiness_from_state(state);
+
+        assert_eq!(report.readiness, SurfaceFrameReadiness::NotReady);
+        assert!(!report.queue_provided);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn surface_frame_readiness_rejects_unready_frame_pipeline() {
+        let mut state = AppleSurfaceFrameState::ready();
+        state.frame_pipeline_ready = false;
+
+        let report = evaluate_apple_surface_frame_readiness_from_state(state);
+
+        assert_eq!(report.readiness, SurfaceFrameReadiness::NotReady);
+        assert!(!report.frame_pipeline_ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn surface_frame_readiness_is_ready_for_valid_private_inputs() {
+        let report =
+            evaluate_apple_surface_frame_readiness_from_state(AppleSurfaceFrameState::ready());
+
+        assert_eq!(report.readiness, SurfaceFrameReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.platform, PlatformKind::MacOS);
+        assert!(report.frame_pipeline_ready);
+        assert!(report.surface_provided);
+        assert!(report.queue_provided);
+        assert_eq!(report.surface_format, TextureTimeFormat::Bgra8Unorm);
+        assert!(report.output_view_created);
+        assert!(report.present_planned);
+        assert!(!report.supports_cpu_fallback);
+        validate_apple_surface_frame_readiness_report(&report).unwrap();
+    }
+
+    #[test]
+    fn surface_frame_config_validation_rejects_invalid_private_frame() {
+        let frame =
+            FramePipelineConfig::new(GlRect::new(0, 0, 0, 32), TextureTimeFormat::Bgra8Unorm);
+        let error = validate_surface_frame_config(SurfaceFrameConfig::new(
+            frame,
+            TextureTimeFormat::Bgra8Unorm,
+        ))
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidSurfaceFrameConfig { reason }
+                if reason.contains("invalid private frame")
+        ));
+    }
+
+    #[test]
+    fn surface_frame_acquisition_failure_maps_to_backend_neutral_error() {
+        let timeout =
+            map_surface_frame_acquisition_failure(AppleSurfaceFrameAcquisitionFailure::Timeout);
+        let occluded =
+            map_surface_frame_acquisition_failure(AppleSurfaceFrameAcquisitionFailure::Occluded);
+        let outdated =
+            map_surface_frame_acquisition_failure(AppleSurfaceFrameAcquisitionFailure::Outdated);
+        let lost = map_surface_frame_acquisition_failure(AppleSurfaceFrameAcquisitionFailure::Lost);
+        let validation =
+            map_surface_frame_acquisition_failure(AppleSurfaceFrameAcquisitionFailure::Validation);
+
+        assert!(matches!(
+            timeout,
+            TextureTimeError::SurfaceFrameAcquisitionFailed {
+                backend: BackendKind::Metal,
+                reason: "timeout"
+            }
+        ));
+        assert!(matches!(
+            occluded,
+            TextureTimeError::SurfaceFrameAcquisitionFailed {
+                backend: BackendKind::Metal,
+                reason: "occluded surface"
+            }
+        ));
+        assert!(matches!(
+            outdated,
+            TextureTimeError::SurfaceFrameAcquisitionFailed {
+                backend: BackendKind::Metal,
+                reason: "outdated surface"
+            }
+        ));
+        assert!(matches!(
+            lost,
+            TextureTimeError::SurfaceFrameAcquisitionFailed {
+                backend: BackendKind::Metal,
+                reason: "lost surface"
+            }
+        ));
+        assert!(matches!(
+            validation,
+            TextureTimeError::SurfaceFrameAcquisitionFailed {
+                backend: BackendKind::Metal,
+                reason: "surface validation error"
+            }
+        ));
+    }
+
+    #[test]
+    fn surface_frame_success_outcome_records_presented_clean_idle() {
+        let gl_write = GlWriteOutcome::full_surface_pending_wgpu_sync();
+        let sync = CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+            CrossApiSyncState::GlWritePendingWgpuSync,
+        );
+        let submission =
+            WgpuCommandSubmissionOutcome::blocking_device_poll_success(CrossApiSyncState::Clean);
+        let frame = FramePipelineOutcome::completed_macos_metal(gl_write, sync, submission);
+        let outcome = successful_surface_frame_outcome(frame);
+
+        assert!(outcome.acquired_surface_texture);
+        assert!(outcome.encoded_and_submitted_frame);
+        assert!(outcome.waited_for_completion);
+        assert!(outcome.presented);
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn surface_frame_failure_after_acquisition_does_not_present() {
+        let outcome = surface_frame_failure_after_acquisition_outcome(
+            None,
+            CrossApiSyncState::WgpuReadPendingGlSync,
+            AccessState::Idle,
+        );
+
+        assert!(outcome.acquired_surface_texture);
+        assert!(!outcome.encoded_and_submitted_frame);
+        assert!(!outcome.waited_for_completion);
+        assert!(!outcome.presented);
+        assert_eq!(
+            outcome.final_sync_state,
+            CrossApiSyncState::WgpuReadPendingGlSync
+        );
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
     fn frame_pipeline_success_outcome_records_completed_clean_idle() {
         let gl_write = GlWriteOutcome::full_surface_pending_wgpu_sync();
         let sync = CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
@@ -4332,6 +4757,10 @@ mod tests {
         let method_submit_token = [".", "submit("].concat();
         let surface_acquire_token = ["get_current", "_texture"].concat();
         let present_token = [".", "present("].concat();
+        let surface_configure_token = [".", "configure("].concat();
+        let surf_make_token = ["create", "_surface"].concat();
+        let window_handle_token = ["raw", "_window"].concat();
+        let windowing_crate_token = ["t", "ao"].concat();
         let copy_to_buffer_token = ["copy_texture", "_to_buffer"].concat();
         let copy_to_texture_token = ["copy_texture", "_to_texture"].concat();
         let buffer_to_texture_copy_token = ["copy_buffer", "_to_texture"].concat();
@@ -4386,6 +4815,10 @@ mod tests {
             method_submit_token.clone(),
             surface_acquire_token.clone(),
             present_token.clone(),
+            surface_configure_token.clone(),
+            surf_make_token.clone(),
+            window_handle_token.clone(),
+            windowing_crate_token.clone(),
             copy_to_buffer_token.clone(),
             copy_to_texture_token.clone(),
             buffer_to_texture_copy_token.clone(),
@@ -4441,11 +4874,15 @@ mod tests {
         assert_eq!(apple_gl.matches(&set_pipeline_token).count(), 1);
         assert_eq!(apple_gl.matches(&set_bind_group_token).count(), 1);
         assert_eq!(apple_gl.matches(&draw_token).count(), 1);
+        assert_eq!(apple_gl.matches(&surface_acquire_token).count(), 1);
+        assert_eq!(apple_gl.matches(&present_token).count(), 1);
         for forbidden in [
             indexed_draw_token,
             queue_submit_token,
-            surface_acquire_token,
-            present_token,
+            surface_configure_token,
+            surf_make_token,
+            window_handle_token,
+            windowing_crate_token,
             copy_to_buffer_token,
             copy_to_texture_token,
             buffer_to_texture_copy_token,
@@ -4466,7 +4903,7 @@ mod tests {
             .find("pub(crate) fn run_private_macos_apple_frame_pipeline")
             .expect("Phase 22 private frame orchestration function must exist");
         let orchestration_end = apple_gl[orchestration_start..]
-            .find("\n}\n\n#[cfg(test)]")
+            .find("\n}\n\n#[cfg(all(target_os = \"macos\", feature = \"apple-gl-gleam\"))]\npub(crate) fn evaluate_private_macos_apple_surface_frame_readiness")
             .map(|offset| orchestration_start + offset)
             .expect("Phase 22 private frame orchestration function end marker must exist");
         let orchestration = &apple_gl[orchestration_start..orchestration_end];
@@ -4514,6 +4951,35 @@ mod tests {
                 "orchestration directly contains forbidden low-level operation {forbidden}"
             );
         }
+
+        let surface_start = apple_gl
+            .find("pub(crate) fn run_private_macos_apple_surface_frame")
+            .expect("Phase 23 private surface frame helper must exist");
+        let surface_end = apple_gl[surface_start..]
+            .find("\n}\n\n#[cfg(test)]")
+            .map(|offset| surface_start + offset)
+            .expect("Phase 23 private surface frame helper end marker must exist");
+        let surface_helper = &apple_gl[surface_start..surface_end];
+        assert!(surface_helper.contains(&surface_acquire_token));
+        assert!(surface_helper.contains("run_private_macos_apple_frame_pipeline"));
+        assert!(surface_helper.contains(&present_token));
+        for forbidden in [
+            ["create_command", "_encoder"].concat(),
+            [".", "submit("].concat(),
+            [".", "poll("].concat(),
+            ["begin_render", "_pass"].concat(),
+            [".", "draw("].concat(),
+            "CGLTexImageIOSurface2D".to_owned(),
+            ["glBlit", "Framebuffer"].concat(),
+            ["glFence", "Sync"].concat(),
+            ["glClient", "WaitSync"].concat(),
+            ["glDelete", "Sync"].concat(),
+        ] {
+            assert!(
+                !surface_helper.contains(&forbidden),
+                "surface helper directly contains forbidden low-level operation {forbidden}"
+            );
+        }
     }
 
     #[test]
@@ -4550,6 +5016,8 @@ mod tests {
                 ["wgpu", "::CommandEncoder"].concat(),
                 ["wgpu", "::CommandBuffer"].concat(),
                 ["wgpu", "::Queue"].concat(),
+                ["wgpu", "::Surface"].concat(),
+                ["wgpu", "::SurfaceTexture"].concat(),
                 ["wgpu", "::SubmissionIndex"].concat(),
                 ["wgpu", "::RenderPass"].concat(),
                 ["wgpu", "::PipelineLayout"].concat(),
