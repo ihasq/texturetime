@@ -10,7 +10,8 @@ use texturetime_core::{
     GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
     PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
     TextureTimeFormat, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness, WgpuReadLeaseReadinessReport,
-    WgpuReadPermit, WgpuSampledBindingOutcome, WgpuSampledBindingReadiness,
+    WgpuReadPermit, WgpuRenderPipelineOutcome, WgpuRenderPipelineReadiness,
+    WgpuRenderPipelineReadinessReport, WgpuSampledBindingOutcome, WgpuSampledBindingReadiness,
     WgpuSampledBindingReadinessReport, WgpuSamplerFilter, WgpuSamplerPlan,
 };
 
@@ -207,6 +208,94 @@ impl Default for Wgpu29SampledBindGroupLayoutPlan {
         Self {
             texture_binding: 0,
             sampler_binding: 1,
+        }
+    }
+}
+
+/// Private WGSL used by the Phase 19 sampled render pipeline package.
+///
+/// The shader contract is fixed to group 0 binding 0 for the sampled texture
+/// and group 0 binding 1 for the sampler.
+pub(crate) const PRIVATE_SAMPLING_SHADER_WGSL: &str = r#"
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0)
+var texturetime_texture: texture_2d<f32>;
+
+@group(0) @binding(1)
+var texturetime_sampler: sampler;
+
+@vertex
+fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOut {
+    var positions = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -3.0),
+        vec2<f32>(3.0, 1.0),
+        vec2<f32>(-1.0, 1.0),
+    );
+    var uvs = array<vec2<f32>, 3>(
+        vec2<f32>(0.0, 2.0),
+        vec2<f32>(2.0, 0.0),
+        vec2<f32>(0.0, 0.0),
+    );
+
+    var out: VertexOut;
+    out.position = vec4<f32>(positions[vertex_index], 0.0, 1.0);
+    out.uv = uvs[vertex_index];
+    return out;
+}
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return textureSample(texturetime_texture, texturetime_sampler, in.uv);
+}
+"#;
+
+/// Fixed Phase 19 private sampled pipeline layout plan.
+///
+/// This is a planning artifact. It does not own a pipeline layout.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct Wgpu29SamplingPipelineLayoutPlan {
+    pub(crate) sampled_bind_group_index: u32,
+}
+
+/// Fixed Phase 19 private sampled render pipeline plan.
+///
+/// This is a planning artifact. It does not own a render pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Wgpu29SamplingRenderPipelinePlan {
+    pub(crate) color_target_format: TextureTimeFormat,
+    pub(crate) sampled_bind_group_index: u32,
+}
+
+impl Wgpu29SamplingRenderPipelinePlan {
+    fn new(color_target_format: TextureTimeFormat) -> Self {
+        Self {
+            color_target_format,
+            sampled_bind_group_index: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleWgpuSamplingPipelineState {
+    sampled_binding_ready: bool,
+    color_target_format: TextureTimeFormat,
+    shader_planned: bool,
+    pipeline_layout_planned: bool,
+    render_pipeline_planned: bool,
+}
+
+impl AppleWgpuSamplingPipelineState {
+    fn ready(color_target_format: TextureTimeFormat) -> Self {
+        Self {
+            sampled_binding_ready: true,
+            color_target_format,
+            shader_planned: true,
+            pipeline_layout_planned: true,
+            render_pipeline_planned: true,
         }
     }
 }
@@ -506,6 +595,108 @@ const fn successful_sampled_binding_outcome(
     }
 }
 
+fn color_target_format_is_supported(format: TextureTimeFormat) -> bool {
+    matches!(
+        format,
+        TextureTimeFormat::Bgra8Unorm | TextureTimeFormat::Rgba8Unorm
+    )
+}
+
+fn validate_sampling_render_target_format(
+    format: TextureTimeFormat,
+) -> Result<(), TextureTimeError> {
+    if color_target_format_is_supported(format) {
+        Ok(())
+    } else {
+        Err(TextureTimeError::UnsupportedRenderTargetFormat { format })
+    }
+}
+
+fn evaluate_apple_wgpu_sampling_pipeline_readiness_from_state(
+    state: AppleWgpuSamplingPipelineState,
+) -> WgpuRenderPipelineReadinessReport {
+    let ready = state.sampled_binding_ready
+        && state.shader_planned
+        && state.pipeline_layout_planned
+        && state.render_pipeline_planned
+        && color_target_format_is_supported(state.color_target_format);
+    let readiness = if ready {
+        WgpuRenderPipelineReadiness::Ready
+    } else {
+        WgpuRenderPipelineReadiness::NotReady
+    };
+
+    WgpuRenderPipelineReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        state.sampled_binding_ready,
+        state.color_target_format,
+        state.shader_planned,
+        state.pipeline_layout_planned,
+        state.render_pipeline_planned,
+    )
+}
+
+fn validate_apple_wgpu_sampling_pipeline_readiness_report(
+    report: &WgpuRenderPipelineReadinessReport,
+) -> Result<(), TextureTimeError> {
+    validate_sampling_render_target_format(report.color_target_format)?;
+
+    if report.readiness != WgpuRenderPipelineReadiness::Ready {
+        return Err(TextureTimeError::WgpuRenderPipelineUnavailable {
+            backend: report.backend,
+            reason: "private sampled render pipeline requires Ready preflight",
+        });
+    }
+
+    if report.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private sampled render pipeline must not enable CPU fallback",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_sampling_pipeline_layout_plan(
+    plan: &Wgpu29SamplingPipelineLayoutPlan,
+) -> Result<(), TextureTimeError> {
+    if plan.sampled_bind_group_index == 0 {
+        Ok(())
+    } else {
+        Err(TextureTimeError::WgpuPipelineCreationFailed {
+            backend: BackendKind::Metal,
+            resource: "PipelineLayout",
+            reason: "Phase 19 sampled pipeline layout requires bind group index 0",
+        })
+    }
+}
+
+fn validate_sampling_render_pipeline_plan(
+    plan: &Wgpu29SamplingRenderPipelinePlan,
+) -> Result<(), TextureTimeError> {
+    validate_sampling_render_target_format(plan.color_target_format)?;
+
+    if plan.sampled_bind_group_index == 0 {
+        Ok(())
+    } else {
+        Err(TextureTimeError::WgpuPipelineCreationFailed {
+            backend: BackendKind::Metal,
+            resource: "RenderPipeline",
+            reason: "Phase 19 sampled render pipeline requires bind group index 0",
+        })
+    }
+}
+
+const fn successful_sampling_pipeline_outcome(
+    plan: &Wgpu29SamplingRenderPipelinePlan,
+) -> WgpuRenderPipelineOutcome {
+    WgpuRenderPipelineOutcome::private_sampled_pipeline(
+        plan.color_target_format,
+        plan.sampled_bind_group_index,
+    )
+}
+
 fn map_wgpu_sampler_filter(filter: WgpuSamplerFilter) -> wgpu::FilterMode {
     match filter {
         WgpuSamplerFilter::Nearest => wgpu::FilterMode::Nearest,
@@ -638,6 +829,15 @@ pub(crate) struct AppleWgpuSampledBindingPackage<
     outcome: WgpuSampledBindingOutcome,
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) struct AppleWgpuSamplingPipelinePackage {
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    render_pipeline: wgpu::RenderPipeline,
+    color_target_format: TextureTimeFormat,
+    outcome: WgpuRenderPipelineOutcome,
+}
+
 impl<T, V> fmt::Debug for AppleWgpuReadLease<'_, T, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppleWgpuReadLease")
@@ -688,6 +888,23 @@ impl<'lease, T>
 
     pub(crate) fn bind_group_layout(&self) -> &wgpu::BindGroupLayout {
         &self.bind_group_layout
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl fmt::Debug for AppleWgpuSamplingPipelinePackage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppleWgpuSamplingPipelinePackage")
+            .field("color_target_format", &self.color_target_format)
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl AppleWgpuSamplingPipelinePackage {
+    pub(crate) fn outcome(&self) -> WgpuRenderPipelineOutcome {
+        self.outcome
     }
 }
 
@@ -1635,6 +1852,115 @@ pub(crate) fn create_private_sampled_binding_package_for_macos_target<'lease, 'r
     })
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_private_sampling_shader_module(
+    adapter: &crate::Wgpu29Adapter<'_>,
+) -> Result<wgpu::ShaderModule, TextureTimeError> {
+    Ok(adapter
+        .device()
+        .create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("texturetime private sampled texture shader"),
+            source: wgpu::ShaderSource::Wgsl(PRIVATE_SAMPLING_SHADER_WGSL.into()),
+        }))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_private_sampling_pipeline_layout(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    sampled_layout: &wgpu::BindGroupLayout,
+    plan: &Wgpu29SamplingPipelineLayoutPlan,
+) -> Result<wgpu::PipelineLayout, TextureTimeError> {
+    validate_sampling_pipeline_layout_plan(plan)?;
+
+    let bind_group_layouts = [Some(sampled_layout)];
+    Ok(adapter
+        .device()
+        .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("texturetime private sampled pipeline layout"),
+            bind_group_layouts: &bind_group_layouts,
+            immediate_size: 0,
+        }))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_private_sampling_render_pipeline(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    shader: &wgpu::ShaderModule,
+    layout: &wgpu::PipelineLayout,
+    plan: &Wgpu29SamplingRenderPipelinePlan,
+) -> Result<wgpu::RenderPipeline, TextureTimeError> {
+    validate_sampling_render_pipeline_plan(plan)?;
+
+    let color_targets = [Some(wgpu::ColorTargetState {
+        format: crate::map_texture_format(plan.color_target_format),
+        blend: None,
+        write_mask: wgpu::ColorWrites::ALL,
+    })];
+
+    Ok(adapter
+        .device()
+        .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("texturetime private sampled render pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                unclipped_depth: false,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &color_targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        }))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_private_sampling_pipeline_package_for_macos_target(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    sampled_layout: &wgpu::BindGroupLayout,
+    color_target_format: TextureTimeFormat,
+) -> Result<AppleWgpuSamplingPipelinePackage, TextureTimeError> {
+    let state = AppleWgpuSamplingPipelineState::ready(color_target_format);
+    let report = evaluate_apple_wgpu_sampling_pipeline_readiness_from_state(state);
+    validate_apple_wgpu_sampling_pipeline_readiness_report(&report)?;
+
+    let layout_plan = Wgpu29SamplingPipelineLayoutPlan::default();
+    let render_pipeline_plan = Wgpu29SamplingRenderPipelinePlan::new(color_target_format);
+    let shader = create_private_sampling_shader_module(adapter)?;
+    let pipeline_layout =
+        create_private_sampling_pipeline_layout(adapter, sampled_layout, &layout_plan)?;
+    let render_pipeline = create_private_sampling_render_pipeline(
+        adapter,
+        &shader,
+        &pipeline_layout,
+        &render_pipeline_plan,
+    )?;
+
+    Ok(AppleWgpuSamplingPipelinePackage {
+        shader,
+        pipeline_layout,
+        render_pipeline,
+        color_target_format,
+        outcome: successful_sampling_pipeline_outcome(&render_pipeline_plan),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2419,6 +2745,100 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sampling_pipeline_readiness_is_not_ready_without_sampled_binding() {
+        let mut state = AppleWgpuSamplingPipelineState::ready(TextureTimeFormat::Bgra8Unorm);
+        state.sampled_binding_ready = false;
+
+        let report = evaluate_apple_wgpu_sampling_pipeline_readiness_from_state(state);
+
+        assert_eq!(report.readiness, WgpuRenderPipelineReadiness::NotReady);
+        assert!(!report.sampled_binding_ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn sampling_pipeline_readiness_is_ready_for_valid_plans() {
+        let report = evaluate_apple_wgpu_sampling_pipeline_readiness_from_state(
+            AppleWgpuSamplingPipelineState::ready(TextureTimeFormat::Bgra8Unorm),
+        );
+
+        assert_eq!(report.readiness, WgpuRenderPipelineReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert!(report.sampled_binding_ready);
+        assert!(report.shader_planned);
+        assert!(report.pipeline_layout_planned);
+        assert!(report.render_pipeline_planned);
+        assert!(!report.supports_cpu_fallback);
+        validate_apple_wgpu_sampling_pipeline_readiness_report(&report).unwrap();
+    }
+
+    #[test]
+    fn sampling_pipeline_layout_plan_uses_group_zero() {
+        let plan = Wgpu29SamplingPipelineLayoutPlan::default();
+
+        assert_eq!(plan.sampled_bind_group_index, 0);
+        validate_sampling_pipeline_layout_plan(&plan).unwrap();
+    }
+
+    #[test]
+    fn sampling_render_pipeline_plan_accepts_bgra_and_rgba() {
+        let bgra = Wgpu29SamplingRenderPipelinePlan::new(TextureTimeFormat::Bgra8Unorm);
+        let rgba = Wgpu29SamplingRenderPipelinePlan::new(TextureTimeFormat::Rgba8Unorm);
+
+        assert_eq!(bgra.color_target_format, TextureTimeFormat::Bgra8Unorm);
+        assert_eq!(bgra.sampled_bind_group_index, 0);
+        validate_sampling_render_pipeline_plan(&bgra).unwrap();
+        assert_eq!(rgba.color_target_format, TextureTimeFormat::Rgba8Unorm);
+        assert_eq!(rgba.sampled_bind_group_index, 0);
+        validate_sampling_render_pipeline_plan(&rgba).unwrap();
+    }
+
+    #[test]
+    fn sampling_pipeline_outcome_uses_group_zero_without_cpu_fallback() {
+        let plan = Wgpu29SamplingRenderPipelinePlan::new(TextureTimeFormat::Bgra8Unorm);
+        let outcome = successful_sampling_pipeline_outcome(&plan);
+
+        assert_eq!(outcome.color_target_format, TextureTimeFormat::Bgra8Unorm);
+        assert_eq!(outcome.sampled_binding_group_index, 0);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn sampling_shader_contract_matches_sampled_binding_package() {
+        assert!(PRIVATE_SAMPLING_SHADER_WGSL.contains("@group(0) @binding(0)"));
+        assert!(PRIVATE_SAMPLING_SHADER_WGSL.contains("texture_2d<f32>"));
+        assert!(PRIVATE_SAMPLING_SHADER_WGSL.contains("@group(0) @binding(1)"));
+        assert!(PRIVATE_SAMPLING_SHADER_WGSL.contains("var texturetime_sampler: sampler"));
+        assert!(PRIVATE_SAMPLING_SHADER_WGSL.contains("@builtin(vertex_index)"));
+        assert!(PRIVATE_SAMPLING_SHADER_WGSL.contains("textureSample"));
+        assert!(PRIVATE_SAMPLING_SHADER_WGSL.contains("array<vec2<f32>, 3>"));
+    }
+
+    #[test]
+    fn sampling_pipeline_readiness_rejects_unplanned_shader_layout_or_pipeline() {
+        let mut state = AppleWgpuSamplingPipelineState::ready(TextureTimeFormat::Bgra8Unorm);
+        state.shader_planned = false;
+        assert_eq!(
+            evaluate_apple_wgpu_sampling_pipeline_readiness_from_state(state).readiness,
+            WgpuRenderPipelineReadiness::NotReady
+        );
+
+        let mut state = AppleWgpuSamplingPipelineState::ready(TextureTimeFormat::Bgra8Unorm);
+        state.pipeline_layout_planned = false;
+        assert_eq!(
+            evaluate_apple_wgpu_sampling_pipeline_readiness_from_state(state).readiness,
+            WgpuRenderPipelineReadiness::NotReady
+        );
+
+        let mut state = AppleWgpuSamplingPipelineState::ready(TextureTimeFormat::Bgra8Unorm);
+        state.render_pipeline_planned = false;
+        assert_eq!(
+            evaluate_apple_wgpu_sampling_pipeline_readiness_from_state(state).readiness,
+            WgpuRenderPipelineReadiness::NotReady
+        );
+    }
+
     #[cfg(feature = "apple-gl-gleam")]
     #[test]
     fn gl_client_wait_result_mapping_is_explicit() {
@@ -2486,6 +2906,9 @@ mod tests {
         let pipeline_layout_token = ["create_pipeline", "_layout"].concat();
         let shader_module_token = ["create_shader", "_module"].concat();
         let command_encoder_token = ["create_command", "_encoder"].concat();
+        let render_pass_begin_token = ["begin_render", "_pass"].concat();
+        let draw_token = [".", "draw("].concat();
+        let draw_indexed_token = [".", "draw_indexed("].concat();
         let queue_submit_token = ["Queue::", "submit"].concat();
         let method_submit_token = [".", "submit("].concat();
         let copy_to_buffer_token = ["copy_texture", "_to_buffer"].concat();
@@ -2524,6 +2947,9 @@ mod tests {
             pipeline_layout_token.clone(),
             shader_module_token.clone(),
             command_encoder_token.clone(),
+            render_pass_begin_token.clone(),
+            draw_token.clone(),
+            draw_indexed_token.clone(),
             queue_submit_token.clone(),
             method_submit_token.clone(),
             copy_to_buffer_token.clone(),
@@ -2563,11 +2989,14 @@ mod tests {
         assert_eq!(apple_gl.matches(&bind_group_layout_token).count(), 1);
         assert_eq!(apple_gl.matches(&sampler_token).count(), 1);
         assert_eq!(apple_gl.matches(&bind_group_token).count(), 1);
+        assert_eq!(apple_gl.matches(&render_pipeline_token).count(), 1);
+        assert_eq!(apple_gl.matches(&pipeline_layout_token).count(), 1);
+        assert_eq!(apple_gl.matches(&shader_module_token).count(), 1);
         for forbidden in [
-            render_pipeline_token,
-            pipeline_layout_token,
-            shader_module_token,
             command_encoder_token,
+            render_pass_begin_token,
+            draw_token,
+            draw_indexed_token,
             queue_submit_token,
             method_submit_token,
             copy_to_buffer_token,
@@ -2609,7 +3038,13 @@ mod tests {
                 ["wgpu", "::TextureView"].concat(),
                 ["wgpu", "::BindGroup"].concat(),
                 ["wgpu", "::Sampler"].concat(),
+                ["wgpu", "::RenderPipeline"].concat(),
+                ["wgpu", "::PipelineLayout"].concat(),
+                ["wgpu", "::ShaderModule"].concat(),
                 ["pub fn ", "bind_group"].concat(),
+                ["pub fn ", "render_pipeline"].concat(),
+                ["pub fn ", "pipeline_layout"].concat(),
+                ["pub fn ", "shader_module"].concat(),
                 ["pub fn ", "texture_view"].concat(),
                 ["pub fn ", "texture", "(&self)"].concat(),
                 "raw_iosurface".to_owned(),

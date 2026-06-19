@@ -201,3 +201,12 @@ It does not submit GPU work and does not make the object public.
 
 The package lifetime is also the wgpu read access lifetime.
 GL writes must not begin while the sampled binding package is alive.
+
+## render pipeline package invariant
+
+A private render pipeline package must use the same bind group layout contract
+as the private sampled binding package.
+
+Render pipeline creation is not rendering.
+It does not access the texture contents, does not submit GPU work, and does
+not make private handles public.

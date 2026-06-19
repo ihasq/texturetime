@@ -2723,7 +2723,6 @@ mod tests {
             ["copy_buffer", "_to_texture"].concat(),
             ["glRead", "Pixels"].concat(),
             ["map", "_async"].concat(),
-            ["create_render", "_pipeline"].concat(),
             ["create_command", "_encoder"].concat(),
             ["Queue::", "submit"].concat(),
             ["from_gl", "_texture"].concat(),

@@ -71,6 +71,12 @@ while creating a private sampler, bind group layout, and bind group. It does
 not create shaders, render pipelines, command encoders, queue submissions, or
 public wgpu accessors.
 
+Phase 19 adds the private sampled render pipeline package described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md). It creates a private shader module,
+pipeline layout, and render pipeline that match the Phase 18 bind group
+contract. It does not create command encoders, render passes, draw calls, queue
+submissions, presentation, or public wgpu accessors.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -85,8 +91,9 @@ Construction step state:
 10. GL-to-wgpu blocking synchronization - implemented internally
 11. Private wgpu read lease / TextureView - implemented internally
 12. Private sampled bind group package - implemented internally
-13. Render pass / compositor integration - future
-14. Public SharedTexture API - future
+13. Private sampled render pipeline package - implemented internally
+14. Render pass / compositor integration - future
+15. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

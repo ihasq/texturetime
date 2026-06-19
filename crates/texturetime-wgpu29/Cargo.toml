@@ -14,7 +14,7 @@ apple-gl-gleam = ["dep:gleam", "dep:texturetime-gleam"]
 gleam = { version = "0.15", optional = true }
 texturetime-core = { version = "0.1.0", path = "../texturetime-core" }
 texturetime-gleam = { version = "0.1.0", path = "../texturetime-gleam", optional = true }
-wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "metal", "dx12"] }
+wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "metal", "dx12", "wgsl"] }
 wgpu-hal = { version = "29", default-features = false, features = ["vulkan", "metal", "dx12"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]

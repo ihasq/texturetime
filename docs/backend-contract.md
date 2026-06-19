@@ -85,6 +85,13 @@ backend-neutral rendering or presentation abstraction exists.
 Bind group creation must remain separated from render pass execution and queue
 submission.
 
+Backend-private render pipeline packages may contain shader modules, pipeline
+layouts, and render pipelines. These objects must remain private until a
+backend-neutral rendering abstraction exists.
+
+Pipeline creation must remain separated from render pass execution and queue
+submission.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

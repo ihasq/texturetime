@@ -479,3 +479,41 @@ NotImplemented for render pipelines, render passes, queue submission, and public
 Phase 18 creates only a backend-private sampled binding package. It does not
 create shader modules, pipeline layouts, render pipelines, command encoders,
 render passes, queue submissions, or public wgpu object accessors.
+
+## Phase 19 private sampled render pipeline package flow
+
+```text
+private sampled BindGroupLayout from Phase 18
+  |
+  v
+private WGSL shader contract:
+  group 0 binding 0 = sampled texture
+  group 0 binding 1 = sampler
+  |
+  v
+private wgpu::Device::create_shader_module
+  |
+  v
+private PipelineLayout plan: sampled bind group index 0
+  |
+  v
+private wgpu::Device::create_pipeline_layout
+  |
+  v
+private RenderPipeline plan:
+  fullscreen triangle, no vertex buffer, no depth/stencil, replace color output
+  |
+  v
+private wgpu::Device::create_render_pipeline
+  |
+  v
+private AppleWgpuSamplingPipelinePackage
+  |
+  v
+NotImplemented for command encoders, render passes, draw calls, queue submission, and public SharedTexture construction
+```
+
+Phase 19 creates only a backend-private sampled render pipeline package. It
+does not begin a render pass, issue draw calls, submit GPU work, present a
+surface, or expose shader modules, pipeline layouts, render pipelines, bind
+groups, texture views, or textures through the public API.

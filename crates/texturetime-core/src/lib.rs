@@ -500,6 +500,63 @@ impl WgpuSampledBindingReadinessReport {
     }
 }
 
+/// Whether a backend-private render pipeline package can be created.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuRenderPipelineReadiness {
+    /// All preflight requirements for private render pipeline creation have
+    /// been satisfied.
+    Ready,
+    /// One or more render pipeline package requirements are not yet satisfied.
+    NotReady,
+}
+
+/// Backend-neutral report for private render pipeline package preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuRenderPipelineReadinessReport {
+    /// Overall readiness after evaluating all render pipeline inputs.
+    pub readiness: WgpuRenderPipelineReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Whether private sampled binding package preflight is ready.
+    pub sampled_binding_ready: bool,
+    /// Color target format planned for the render pipeline.
+    pub color_target_format: TextureTimeFormat,
+    /// Whether a private shader module plan is available.
+    pub shader_planned: bool,
+    /// Whether a private pipeline layout plan is available.
+    pub pipeline_layout_planned: bool,
+    /// Whether a private render pipeline plan is available.
+    pub render_pipeline_planned: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuRenderPipelineReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    pub const fn new(
+        readiness: WgpuRenderPipelineReadiness,
+        backend: BackendKind,
+        sampled_binding_ready: bool,
+        color_target_format: TextureTimeFormat,
+        shader_planned: bool,
+        pipeline_layout_planned: bool,
+        render_pipeline_planned: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            sampled_binding_ready,
+            color_target_format,
+            shader_planned,
+            pipeline_layout_planned,
+            render_pipeline_planned,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// Filter mode used by backend-private wgpu sampler plans.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -740,6 +797,31 @@ impl WgpuSampledBindingOutcome {
             access_state_during_binding: AccessState::WgpuReading,
             sync_state: CrossApiSyncState::Clean,
             sampler_filter: WgpuSamplerFilter::Nearest,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of backend-private sampled render pipeline package creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgpuRenderPipelineOutcome {
+    /// Color target format planned for the private pipeline.
+    pub color_target_format: TextureTimeFormat,
+    /// Bind group index used by the private sampled binding package.
+    pub sampled_binding_group_index: u32,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuRenderPipelineOutcome {
+    /// Successful Phase 19 sampled render pipeline package outcome.
+    pub const fn private_sampled_pipeline(
+        color_target_format: TextureTimeFormat,
+        sampled_binding_group_index: u32,
+    ) -> Self {
+        Self {
+            color_target_format,
+            sampled_binding_group_index,
             supports_cpu_fallback: false,
         }
     }
@@ -1301,6 +1383,24 @@ pub enum TextureTimeError {
         resource: &'static str,
         reason: &'static str,
     },
+    /// Backend-private render pipeline package cannot be created.
+    WgpuRenderPipelineUnavailable {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Render target format is not supported by the private pipeline package.
+    UnsupportedRenderTargetFormat { format: TextureTimeFormat },
+    /// Backend-private shader module creation failed.
+    WgpuShaderCreationFailed {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Backend-private pipeline package creation failed.
+    WgpuPipelineCreationFailed {
+        backend: BackendKind,
+        resource: &'static str,
+        reason: &'static str,
+    },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -1559,6 +1659,31 @@ impl fmt::Display for TextureTimeError {
                     "wgpu bind group package creation failed for {resource} on backend {backend:?}: {reason}"
                 )
             }
+            Self::WgpuRenderPipelineUnavailable { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu render pipeline package unavailable for backend {backend:?}: {reason}"
+                )
+            }
+            Self::UnsupportedRenderTargetFormat { format } => {
+                write!(f, "unsupported render target format: {format:?}")
+            }
+            Self::WgpuShaderCreationFailed { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu shader module creation failed for backend {backend:?}: {reason}"
+                )
+            }
+            Self::WgpuPipelineCreationFailed {
+                backend,
+                resource,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "wgpu pipeline package creation failed for {resource} on backend {backend:?}: {reason}"
+                )
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -1727,6 +1852,24 @@ mod tests {
     }
 
     #[test]
+    fn render_pipeline_readiness_report_does_not_enable_cpu_fallback() {
+        let report = WgpuRenderPipelineReadinessReport::new(
+            WgpuRenderPipelineReadiness::Ready,
+            BackendKind::Metal,
+            true,
+            TextureTimeFormat::Bgra8Unorm,
+            true,
+            true,
+            true,
+        );
+
+        assert_eq!(report.readiness, WgpuRenderPipelineReadiness::Ready);
+        assert_eq!(report.color_target_format, TextureTimeFormat::Bgra8Unorm);
+        assert!(report.sampled_binding_ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
     fn default_sampler_plan_uses_nearest_filters() {
         let plan = WgpuSamplerPlan::default();
 
@@ -1745,6 +1888,16 @@ mod tests {
         );
         assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
         assert_eq!(outcome.sampler_filter, WgpuSamplerFilter::Nearest);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn render_pipeline_outcome_uses_group_zero_without_cpu_fallback() {
+        let outcome =
+            WgpuRenderPipelineOutcome::private_sampled_pipeline(TextureTimeFormat::Rgba8Unorm, 0);
+
+        assert_eq!(outcome.color_target_format, TextureTimeFormat::Rgba8Unorm);
+        assert_eq!(outcome.sampled_binding_group_index, 0);
         assert!(!outcome.supports_cpu_fallback);
     }
 
@@ -2357,6 +2510,32 @@ mod tests {
         assert!(invalid_state.to_string().contains("WrappedForGl"));
         assert!(invalid_state.to_string().contains("GlWritePendingWgpuSync"));
         assert!(creation.to_string().contains("BindGroup"));
+    }
+
+    #[test]
+    fn render_pipeline_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::WgpuRenderPipelineUnavailable {
+            backend: BackendKind::Metal,
+            reason: "sampled binding package is not ready",
+        };
+        let unsupported = TextureTimeError::UnsupportedRenderTargetFormat {
+            format: TextureTimeFormat::Bgra8Unorm,
+        };
+        let shader = TextureTimeError::WgpuShaderCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "shader descriptor validation failed",
+        };
+        let pipeline = TextureTimeError::WgpuPipelineCreationFailed {
+            backend: BackendKind::Metal,
+            resource: "RenderPipeline",
+            reason: "pipeline descriptor validation failed",
+        };
+
+        assert!(unavailable.to_string().contains("render pipeline"));
+        assert!(unavailable.to_string().contains("sampled binding"));
+        assert!(unsupported.to_string().contains("render target format"));
+        assert!(shader.to_string().contains("shader module"));
+        assert!(pipeline.to_string().contains("RenderPipeline"));
     }
 
     #[test]

@@ -134,3 +134,29 @@ The Phase 18 sampler plan is private and defaults to nearest / nearest with
 clamp-to-edge addressing. The bind group layout is private and uses fixed
 bindings: sampled texture at binding 0 and sampler at binding 1. Shader,
 pipeline layout, render pass, and compositor integration are future phases.
+
+## Phase 19 Private Sampled Render Pipeline Package
+
+Phase 19 creates a private wgpu render pipeline package for sampling the
+private texture.
+
+The package contains:
+
+- private ShaderModule
+- private PipelineLayout
+- private RenderPipeline
+
+It does not create a command encoder.
+It does not begin a render pass.
+It does not issue draw calls.
+It does not submit GPU work.
+It does not expose any wgpu objects publicly.
+
+The shader contract matches the Phase 18 sampled binding package: group 0
+binding 0 is the sampled texture and group 0 binding 1 is the sampler.
+The vertex stage uses a fullscreen triangle generated from vertex_index, so no
+vertex buffer is created in this phase.
+
+Pipeline creation is not rendering. Render pass execution, draw calls, queue
+submission, surface presentation, and public compositor integration remain
+future phases.

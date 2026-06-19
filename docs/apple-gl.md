@@ -170,3 +170,12 @@ SharedTexture API. It is not a render pass.
 The package keeps the read lease alive, so AccessTracker remains in
 WgpuReading state while the package exists. A new GL write cannot begin during
 that lifetime.
+
+## Private sampled render pipeline package
+
+Phase 19 does not change GL behavior. The GL target, GL blit, and GL-to-wgpu
+synchronization remain private backend steps.
+
+The new render pipeline package is private and only prepares future wgpu-side
+sampling. It does not create a command encoder, begin a render pass, draw,
+submit GPU work, present a surface, or expose any wgpu object publicly.
