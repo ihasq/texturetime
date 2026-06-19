@@ -6,6 +6,13 @@ Phase 10 does not call create_texture_from_hal.
 Phase 10 does not create wgpu::Texture.
 Phase 10 defines the safety proof required before wrapping.
 
+Phase 11 initializes the IOSurface-backed Metal texture with a Metal render
+pass clear.
+It still does not create wgpu::Texture.
+It still does not call create_texture_from_hal.
+It still does not create a GL write target.
+It still does not implement per-frame GPU synchronization.
+
 Required proof:
 
 1. The MTLTexture was created from the texturetime-owned IOSurface.
@@ -19,16 +26,26 @@ Required proof:
 
 The resource must not be exposed to wgpu until it is initialized.
 
-Potential future initialization strategies:
+Implemented:
 
-- Metal-side clear or blit into the IOSurface-backed texture
+- Metal-side render pass clear
+
+Future:
+
 - GL producer writes the full texture before wgpu wrapping
-- Explicit initialization step during backend construction
+- explicit backend construction initialization variants
 
 CPU readback or CPU staging fallback is not allowed.
 
-Phase 10 implements none of these initialization strategies. IOSurface-backed
-Metal textures remain `Uninitialized` after creation, so readiness reports are
-expected to be `NotReady`.
+Phase 11 uses a backend-private Metal render pass clear as a one-time
+initialization write. The Apple Metal texture descriptor has render-target
+usage internally for this clear, but the public wgpu descriptor remains
+sample-only with `TEXTURE_BINDING`.
 
-Phase 11 should implement an explicit initialization step before wgpu wrapping.
+The blocking wait is used only to prove that the initialization clear has
+completed before the resource may be considered initialized. It is not a CPU
+readback fallback and must not become a per-frame synchronization path.
+
+Wrap-ready is not SharedTexture-ready. `WgpuWrapReadiness::Ready` only means a
+later phase may attempt wgpu wrapping preflight; it does not mean GL wrapping,
+per-frame GPU synchronization, or public `SharedTexture` construction exists.

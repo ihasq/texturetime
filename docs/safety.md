@@ -110,3 +110,13 @@ synchronization requirements have all been satisfied.
 Uninitialized IOSurface-backed textures are not wgpu-safe.
 A successful Metal texture creation is not sufficient proof that the resource
 may be wrapped by wgpu.
+
+## Initialization invariant
+
+An IOSurface-backed Metal texture is considered initialized only after the
+Metal initialization command buffer has completed successfully.
+Creating IOSurface or MTLTexture objects is not sufficient.
+
+The initialization clear is a backend-private GPU write.
+It does not expose render-target usage through the public wgpu texture
+descriptor.

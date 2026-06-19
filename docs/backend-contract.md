@@ -31,6 +31,13 @@ Backend-private API-specific wrappers must pass a wrapping preflight before
 being exposed to wgpu.
 The preflight is not a wgpu texture creation step.
 
+Backend-private initialization may use backend-specific GPU commands.
+Such initialization must not imply public rendering capability unless the public
+wgpu descriptor exposes that usage.
+
+Initialization is separate from per-frame synchronization.
+A one-time initialization wait is allowed only to establish initial contents.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

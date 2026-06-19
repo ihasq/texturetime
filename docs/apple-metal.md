@@ -31,12 +31,16 @@ Phase 10 adds the Apple wgpu wrapping preflight contract described in
 [apple-wgpu-wrap.md](apple-wgpu-wrap.md).
 It does not create wgpu::Texture and does not call create_texture_from_hal.
 
+Phase 11 initializes the IOSurface-backed Metal texture internally with a
+one-time Metal render pass clear. It still does not create wgpu::Texture, GL
+targets, or per-frame GPU synchronization.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
 2. Create Metal texture from IOSurface - implemented internally
 3. Validate wgpu wrapping preflight - implemented internally
-4. Initialize GPU resource contents - future
+4. Initialize GPU resource contents - implemented internally via Metal render pass clear
 5. Create wgpu-hal Metal texture wrapper - future
 6. Wrap with wgpu::Texture - future
 7. Create GL write target - future

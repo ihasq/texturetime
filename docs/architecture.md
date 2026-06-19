@@ -268,3 +268,27 @@ NotImplemented for create_texture_from_hal and wgpu::Texture creation
 
 The preflight report is not a wgpu texture creation step. It only records the
 proof that future wrapping must satisfy.
+
+## Phase 11 Apple Metal initialization flow
+
+```text
+private AppleMetalTextureAllocation = Uninitialized
+  |
+  v
+validate MetalRenderPassClear config
+  |
+  v
+temporary Metal command queue / command buffer / render encoder
+  |
+  v
+render pass clear + store
+  |
+  v
+wait until initialization command buffer completes
+  |
+  v
+ResourceInitialization = Initialized
+```
+
+The temporary Metal command objects are not stored. This initialization step is
+not per-frame synchronization and does not create wgpu::Texture or GL objects.

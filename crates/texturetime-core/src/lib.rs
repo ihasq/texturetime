@@ -162,6 +162,76 @@ pub enum ResourceInitialization {
     Unknown,
 }
 
+/// Backend-neutral initialization strategy.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InitializationStrategy {
+    /// Apple Metal render pass clear used as a one-time initialization write.
+    MetalRenderPassClear,
+    /// Reserved for future producers that fully initialize every texel.
+    ExternalProducerFullWrite,
+    /// No initialization strategy has been planned.
+    NotPlanned,
+}
+
+/// Backend-neutral clear color used by initialization strategies.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClearColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+impl ClearColor {
+    /// Transparent black.
+    pub const TRANSPARENT_BLACK: Self = Self {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    };
+
+    /// Validates that every channel is finite.
+    pub fn validate(self, backend: BackendKind) -> Result<(), TextureTimeError> {
+        if !self.r.is_finite() {
+            return Err(TextureTimeError::InvalidInitialization {
+                backend,
+                reason: "clear color red channel must be finite",
+            });
+        }
+
+        if !self.g.is_finite() {
+            return Err(TextureTimeError::InvalidInitialization {
+                backend,
+                reason: "clear color green channel must be finite",
+            });
+        }
+
+        if !self.b.is_finite() {
+            return Err(TextureTimeError::InvalidInitialization {
+                backend,
+                reason: "clear color blue channel must be finite",
+            });
+        }
+
+        if !self.a.is_finite() {
+            return Err(TextureTimeError::InvalidInitialization {
+                backend,
+                reason: "clear color alpha channel must be finite",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Default for ClearColor {
+    fn default() -> Self {
+        Self::TRANSPARENT_BLACK
+    }
+}
+
 /// Whether a backend-private native resource is ready for future wgpu wrapping.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -659,6 +729,17 @@ pub enum TextureTimeError {
         resource: &'static str,
         reason: &'static str,
     },
+    /// A backend-native initialization command failed.
+    NativeInitializationFailed {
+        backend: BackendKind,
+        resource: &'static str,
+        reason: &'static str,
+    },
+    /// Initialization configuration is invalid for the requested backend.
+    InvalidInitialization {
+        backend: BackendKind,
+        reason: &'static str,
+    },
     /// Future wgpu wrapping preflight failed before texture creation.
     WgpuWrapPreflightFailed {
         backend: BackendKind,
@@ -751,6 +832,22 @@ impl fmt::Display for TextureTimeError {
                 write!(
                     f,
                     "native wrap failed for {resource} on backend {backend:?}: {reason}"
+                )
+            }
+            Self::NativeInitializationFailed {
+                backend,
+                resource,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "native initialization failed for {resource} on backend {backend:?}: {reason}"
+                )
+            }
+            Self::InvalidInitialization { backend, reason } => {
+                write!(
+                    f,
+                    "invalid initialization for backend {backend:?}: {reason}"
                 )
             }
             Self::WgpuWrapPreflightFailed { backend, reason } => {
@@ -857,6 +954,52 @@ mod tests {
 
         assert_eq!(report.readiness, WgpuWrapReadiness::NotReady);
         assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn clear_color_default_is_transparent_black() {
+        assert_eq!(
+            ClearColor::default(),
+            ClearColor {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        );
+        assert_eq!(ClearColor::default(), ClearColor::TRANSPARENT_BLACK);
+    }
+
+    #[test]
+    fn clear_color_rejects_nan_and_infinity() {
+        let invalid = [
+            ClearColor {
+                r: f64::NAN,
+                ..ClearColor::default()
+            },
+            ClearColor {
+                g: f64::INFINITY,
+                ..ClearColor::default()
+            },
+            ClearColor {
+                b: f64::NEG_INFINITY,
+                ..ClearColor::default()
+            },
+            ClearColor {
+                a: f64::NAN,
+                ..ClearColor::default()
+            },
+        ];
+
+        for color in invalid {
+            assert!(matches!(
+                color.validate(BackendKind::Metal),
+                Err(TextureTimeError::InvalidInitialization {
+                    backend: BackendKind::Metal,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -1132,6 +1275,24 @@ mod tests {
         assert!(message.contains("native wrap failed"));
         assert!(message.contains("Metal"));
         assert!(message.contains("MTLTexture"));
+    }
+
+    #[test]
+    fn native_initialization_errors_display_backend_neutral_context() {
+        let failed = TextureTimeError::NativeInitializationFailed {
+            backend: BackendKind::Metal,
+            resource: "MTLTexture",
+            reason: "command buffer did not complete successfully",
+        };
+        let invalid = TextureTimeError::InvalidInitialization {
+            backend: BackendKind::Metal,
+            reason: "clear color red channel must be finite",
+        };
+
+        assert!(failed.to_string().contains("native initialization failed"));
+        assert!(failed.to_string().contains("MTLTexture"));
+        assert!(invalid.to_string().contains("invalid initialization"));
+        assert!(invalid.to_string().contains("finite"));
     }
 
     #[test]

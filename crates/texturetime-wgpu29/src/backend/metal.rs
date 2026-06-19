@@ -3,9 +3,9 @@
 use core::fmt;
 
 use texturetime_core::{
-    plan_synchronization, BackendKind, InteropPath, PlatformKind, ResourceInitialization,
-    ResourceLifecycle, ResourceOwnership, TextureTimeError, TextureTimeFormat, WgpuWrapReadiness,
-    WgpuWrapReadinessReport,
+    plan_synchronization, BackendKind, ClearColor, InitializationStrategy, InteropPath,
+    PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
+    TextureTimeFormat, WgpuWrapReadiness, WgpuWrapReadinessReport,
 };
 
 use super::{BackendDriver, NativeConstructionPlan};
@@ -28,16 +28,18 @@ mod apple {
         kIOSurfaceWidth, IOSurfaceRef,
     };
     use objc2_metal::{
-        MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor,
-        MTLTextureType, MTLTextureUsage,
+        MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+        MTLCommandQueue, MTLDevice, MTLLoadAction, MTLPixelFormat, MTLRenderPassDescriptor,
+        MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+        MTLTextureUsage,
     };
-    use texturetime_core::{BackendKind, TextureTimeError};
+    use texturetime_core::{BackendKind, ClearColor, TextureTimeError};
 
     use super::{
         plan_iosurface_properties, validate_metal_texture_descriptor_plan,
         AppleMetalDeviceIdentity, AppleMetalIoSurfaceDescriptor, AppleMetalPixelFormat,
         AppleMetalStorageMode, AppleMetalTextureDescriptorPlan, AppleMetalTextureType,
-        AppleMetalTextureUsage,
+        AppleMetalTextureUsages,
     };
 
     pub(super) type RetainedIoSurface = CFRetained<IOSurfaceRef>;
@@ -111,7 +113,7 @@ mod apple {
         descriptor.setTextureType(map_mtl_texture_type(plan.texture_type));
         descriptor.setPixelFormat(map_mtl_pixel_format(plan.pixel_format));
         descriptor.setStorageMode(map_mtl_storage_mode(plan.storage_mode));
-        descriptor.setUsage(map_mtl_texture_usage(plan.usage));
+        descriptor.setUsage(map_mtl_texture_usages(plan.usages));
 
         let width =
             usize::try_from(plan.width).map_err(|_| TextureTimeError::InvalidDescriptor {
@@ -167,6 +169,71 @@ mod apple {
             })
     }
 
+    pub(super) fn initialize_metal_texture_with_render_pass_clear(
+        device: &ProtocolObject<dyn MTLDevice>,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        clear_color: ClearColor,
+    ) -> Result<(), TextureTimeError> {
+        let queue =
+            device
+                .newCommandQueue()
+                .ok_or(TextureTimeError::NativeInitializationFailed {
+                    backend: BackendKind::Metal,
+                    resource: "MTLCommandQueue",
+                    reason: "newCommandQueue returned nil",
+                })?;
+        let command_buffer =
+            queue
+                .commandBuffer()
+                .ok_or(TextureTimeError::NativeInitializationFailed {
+                    backend: BackendKind::Metal,
+                    resource: "MTLCommandBuffer",
+                    reason: "commandBuffer returned nil",
+                })?;
+
+        let render_pass = MTLRenderPassDescriptor::new();
+        let color_attachments = render_pass.colorAttachments();
+        // SAFETY: Metal render pass descriptors always expose color attachment
+        // slot 0. The descriptor is retained for the duration of command
+        // encoding, and the texture is the retained IOSurface-backed
+        // MTLTexture owned by AppleMetalTextureAllocation.
+        let color_attachment = unsafe { color_attachments.objectAtIndexedSubscript(0) };
+        color_attachment.setTexture(Some(texture));
+        color_attachment.setLevel(0);
+        color_attachment.setSlice(0);
+        color_attachment.setDepthPlane(0);
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setStoreAction(MTLStoreAction::Store);
+        color_attachment.setClearColor(MTLClearColor {
+            red: clear_color.r,
+            green: clear_color.g,
+            blue: clear_color.b,
+            alpha: clear_color.a,
+        });
+
+        let encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&render_pass)
+            .ok_or(TextureTimeError::NativeInitializationFailed {
+                backend: BackendKind::Metal,
+                resource: "MTLRenderCommandEncoder",
+                reason: "renderCommandEncoderWithDescriptor returned nil",
+            })?;
+        encoder.endEncoding();
+
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+
+        if command_buffer.status() != MTLCommandBufferStatus::Completed {
+            return Err(TextureTimeError::NativeInitializationFailed {
+                backend: BackendKind::Metal,
+                resource: "MTLTexture",
+                reason: "command buffer did not complete successfully",
+            });
+        }
+
+        Ok(())
+    }
+
     pub(super) fn device_identity(
         device: &ProtocolObject<dyn MTLDevice>,
     ) -> AppleMetalDeviceIdentity {
@@ -187,11 +254,18 @@ mod apple {
         }
     }
 
-    fn map_mtl_texture_usage(usage: AppleMetalTextureUsage) -> MTLTextureUsage {
-        match usage {
-            AppleMetalTextureUsage::ShaderRead => MTLTextureUsage::ShaderRead,
-            AppleMetalTextureUsage::RenderTarget => MTLTextureUsage::RenderTarget,
+    fn map_mtl_texture_usages(usages: AppleMetalTextureUsages) -> MTLTextureUsage {
+        let mut mapped = MTLTextureUsage::Unknown;
+
+        if usages.shader_read {
+            mapped |= MTLTextureUsage::ShaderRead;
         }
+
+        if usages.render_target {
+            mapped |= MTLTextureUsage::RenderTarget;
+        }
+
+        mapped
     }
 
     fn map_mtl_texture_type(texture_type: AppleMetalTextureType) -> MTLTextureType {
@@ -216,12 +290,20 @@ pub(crate) enum AppleMetalStorageMode {
     Private,
 }
 
-/// Planned Apple Metal texture usage.
+/// Planned Apple Metal texture usages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum AppleMetalTextureUsage {
-    ShaderRead,
-    #[expect(dead_code, reason = "reserved for future Apple descriptor planning")]
-    RenderTarget,
+pub(crate) struct AppleMetalTextureUsages {
+    pub(crate) shader_read: bool,
+    pub(crate) render_target: bool,
+}
+
+impl AppleMetalTextureUsages {
+    const fn for_phase_11_initialization() -> Self {
+        Self {
+            shader_read: true,
+            render_target: true,
+        }
+    }
 }
 
 /// Planned Apple Metal texture type.
@@ -275,7 +357,7 @@ pub(crate) struct AppleMetalIoSurfaceDescriptor {
     pub(crate) height: u32,
     pub(crate) pixel_format: AppleMetalPixelFormat,
     pub(crate) storage_mode: AppleMetalStorageMode,
-    pub(crate) usage: AppleMetalTextureUsage,
+    pub(crate) usages: AppleMetalTextureUsages,
     pub(crate) plane: usize,
 }
 
@@ -289,11 +371,26 @@ pub(crate) struct AppleMetalTextureDescriptorPlan {
     pub(crate) height: u32,
     pub(crate) pixel_format: AppleMetalPixelFormat,
     pub(crate) storage_mode: AppleMetalStorageMode,
-    pub(crate) usage: AppleMetalTextureUsage,
+    pub(crate) usages: AppleMetalTextureUsages,
     pub(crate) texture_type: AppleMetalTextureType,
     pub(crate) mipmap_level_count: u32,
     pub(crate) sample_count: u32,
     pub(crate) array_length: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AppleMetalInitializationConfig {
+    pub(crate) strategy: InitializationStrategy,
+    pub(crate) clear_color: ClearColor,
+}
+
+impl Default for AppleMetalInitializationConfig {
+    fn default() -> Self {
+        Self {
+            strategy: InitializationStrategy::MetalRenderPassClear,
+            clear_color: ClearColor::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -496,7 +593,7 @@ pub(crate) fn plan_apple_iosurface_descriptor(
         height: plan.texture.size.height,
         pixel_format: map_apple_pixel_format(plan.descriptor.format),
         storage_mode: AppleMetalStorageMode::Shared,
-        usage: AppleMetalTextureUsage::ShaderRead,
+        usages: AppleMetalTextureUsages::for_phase_11_initialization(),
         plane: 0,
     })
 }
@@ -528,9 +625,15 @@ fn validate_apple_iosurface_descriptor(
         });
     }
 
-    if desc.usage != AppleMetalTextureUsage::ShaderRead {
+    if !desc.usages.shader_read {
         return Err(TextureTimeError::InvalidDescriptor {
-            reason: "Phase 8 IOSurface allocation only plans shader-read Metal usage",
+            reason: "Apple IOSurface planning requires shader-read Metal usage",
+        });
+    }
+
+    if !desc.usages.render_target {
+        return Err(TextureTimeError::InvalidDescriptor {
+            reason: "Phase 11 Metal initialization requires render-target Metal usage",
         });
     }
 
@@ -570,7 +673,7 @@ pub(crate) fn plan_metal_texture_descriptor(
         height: desc.height,
         pixel_format: desc.pixel_format,
         storage_mode: desc.storage_mode,
-        usage: desc.usage,
+        usages: desc.usages,
         texture_type: AppleMetalTextureType::D2,
         mipmap_level_count: 1,
         sample_count: 1,
@@ -621,9 +724,15 @@ fn validate_metal_texture_descriptor_plan(
         });
     }
 
-    if plan.usage != AppleMetalTextureUsage::ShaderRead {
+    if !plan.usages.shader_read {
         return Err(TextureTimeError::InvalidDescriptor {
-            reason: "Phase 9 Metal texture planning only enables shader-read usage",
+            reason: "Metal texture planning requires shader-read usage",
+        });
+    }
+
+    if !plan.usages.render_target {
+        return Err(TextureTimeError::InvalidDescriptor {
+            reason: "Phase 11 Metal render pass clear requires render-target usage",
         });
     }
 
@@ -758,6 +867,106 @@ pub(crate) fn validate_apple_wgpu_descriptor_consistency(
     }
 
     Ok(())
+}
+
+fn validate_stored_metal_texture_descriptor_consistency(
+    allocation: &AppleMetalTextureAllocation,
+) -> Result<(), TextureTimeError> {
+    if allocation.descriptor.width != allocation.texture_descriptor.width {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "stored IOSurface width does not match Metal texture descriptor",
+        });
+    }
+
+    if allocation.descriptor.height != allocation.texture_descriptor.height {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "stored IOSurface height does not match Metal texture descriptor",
+        });
+    }
+
+    if allocation.descriptor.pixel_format != allocation.texture_descriptor.pixel_format {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "stored IOSurface format does not match Metal texture descriptor",
+        });
+    }
+
+    if allocation.descriptor.storage_mode != allocation.texture_descriptor.storage_mode {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "stored IOSurface storage mode does not match Metal texture descriptor",
+        });
+    }
+
+    if allocation.descriptor.usages != allocation.texture_descriptor.usages {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "stored IOSurface usages do not match Metal texture descriptor",
+        });
+    }
+
+    if allocation.descriptor.plane != 0 {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "stored IOSurface plane must be 0",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_apple_metal_initialization_request(
+    allocation: &AppleMetalTextureAllocation,
+    config: AppleMetalInitializationConfig,
+) -> Result<(), TextureTimeError> {
+    if config.strategy != InitializationStrategy::MetalRenderPassClear {
+        return Err(TextureTimeError::InvalidInitialization {
+            backend: BackendKind::Metal,
+            reason: "Phase 11 only implements MetalRenderPassClear initialization",
+        });
+    }
+
+    config.clear_color.validate(BackendKind::Metal)?;
+
+    if allocation.ownership != ResourceOwnership::TextureTimeOwned {
+        return Err(TextureTimeError::InvalidInitialization {
+            backend: BackendKind::Metal,
+            reason: "Apple Metal initialization requires texturetime-owned resources",
+        });
+    }
+
+    if allocation.lifecycle != ResourceLifecycle::WrappedForMetal {
+        return Err(TextureTimeError::InvalidInitialization {
+            backend: BackendKind::Metal,
+            reason: "Apple Metal initialization requires WrappedForMetal lifecycle",
+        });
+    }
+
+    if allocation.initialization != ResourceInitialization::Uninitialized {
+        return Err(TextureTimeError::InvalidInitialization {
+            backend: BackendKind::Metal,
+            reason: "Apple Metal initialization requires Uninitialized state",
+        });
+    }
+
+    validate_stored_metal_texture_descriptor_consistency(allocation)?;
+    validate_metal_texture_descriptor_plan(&allocation.texture_descriptor)?;
+
+    if !allocation.texture_descriptor.usages.render_target {
+        return Err(TextureTimeError::InvalidInitialization {
+            backend: BackendKind::Metal,
+            reason: "Metal render pass clear requires render-target usage",
+        });
+    }
+
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn record_apple_metal_initialization_complete(allocation: &mut AppleMetalTextureAllocation) {
+    allocation.initialization = ResourceInitialization::Initialized;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -950,6 +1159,43 @@ pub(crate) fn create_metal_texture_for_iosurface(
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(dead_code)]
+pub(crate) fn initialize_apple_metal_texture_with_clear(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    allocation: &mut AppleMetalTextureAllocation,
+    config: AppleMetalInitializationConfig,
+) -> Result<(), TextureTimeError> {
+    validate_apple_metal_initialization_request(allocation, config)?;
+    confirm_apple_metal_device_identity(adapter, allocation)?;
+
+    with_metal_hal_device(adapter, |device| {
+        apple::initialize_metal_texture_with_render_pass_clear(
+            device.raw_device(),
+            allocation.texture.as_ref(),
+            config.clear_color,
+        )
+    })?;
+
+    record_apple_metal_initialization_complete(allocation);
+
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[allow(dead_code)]
+pub(crate) fn initialize_apple_metal_texture_with_clear(
+    _adapter: &crate::Wgpu29Adapter<'_>,
+    allocation: &mut AppleMetalTextureAllocation,
+    config: AppleMetalInitializationConfig,
+) -> Result<(), TextureTimeError> {
+    validate_apple_metal_initialization_request(allocation, config)?;
+
+    Err(TextureTimeError::UnsupportedPlatform {
+        reason: "Metal render pass clear initialization requires target_os = \"macos\" or target_os = \"ios\"",
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn with_metal_hal_device<R>(
     adapter: &crate::Wgpu29Adapter<'_>,
     f: impl FnOnce(&wgpu_hal::metal::Device) -> Result<R, TextureTimeError>,
@@ -1130,8 +1376,40 @@ mod tests {
         assert_eq!(descriptor.height, 32);
         assert_eq!(descriptor.pixel_format, AppleMetalPixelFormat::Bgra8Unorm);
         assert_eq!(descriptor.storage_mode, AppleMetalStorageMode::Shared);
-        assert_eq!(descriptor.usage, AppleMetalTextureUsage::ShaderRead);
+        assert!(descriptor.usages.shader_read);
+        assert!(descriptor.usages.render_target);
         assert_eq!(descriptor.plane, 0);
+    }
+
+    #[test]
+    fn apple_metal_texture_usage_includes_shader_read_and_render_target() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let descriptor = plan_apple_iosurface_descriptor(&plan).unwrap();
+        let texture = plan_metal_texture_descriptor(&descriptor).unwrap();
+
+        assert!(texture.usages.shader_read);
+        assert!(texture.usages.render_target);
+    }
+
+    #[test]
+    fn wgpu_descriptor_usage_remains_texture_binding_only() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        assert_eq!(plan.texture.usage, wgpu::TextureUsages::TEXTURE_BINDING);
+        assert!(!plan
+            .texture
+            .usage
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT));
     }
 
     #[test]
@@ -1192,7 +1470,7 @@ mod tests {
         assert_eq!(texture.height, descriptor.height);
         assert_eq!(texture.pixel_format, descriptor.pixel_format);
         assert_eq!(texture.storage_mode, AppleMetalStorageMode::Shared);
-        assert_eq!(texture.usage, AppleMetalTextureUsage::ShaderRead);
+        assert_eq!(texture.usages, descriptor.usages);
     }
 
     #[test]
@@ -1439,6 +1717,101 @@ mod tests {
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     #[test]
+    fn initialization_transition_changes_state_to_initialized() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let mut allocation = metal_texture_allocation_for_test(&plan);
+        let config = AppleMetalInitializationConfig::default();
+
+        validate_apple_metal_initialization_request(&allocation, config).unwrap();
+        record_apple_metal_initialization_complete(&mut allocation);
+
+        assert_eq!(
+            allocation.initialization,
+            ResourceInitialization::Initialized
+        );
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn initialization_cannot_run_twice() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let mut allocation = metal_texture_allocation_for_test(&plan);
+        let config = AppleMetalInitializationConfig::default();
+
+        record_apple_metal_initialization_complete(&mut allocation);
+        let error = validate_apple_metal_initialization_request(&allocation, config).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidInitialization {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("Uninitialized")
+        ));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn initialization_fails_if_lifecycle_is_not_wrapped_for_metal() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let mut allocation = metal_texture_allocation_for_test(&plan);
+        allocation.lifecycle = ResourceLifecycle::AllocatedNative;
+        let config = AppleMetalInitializationConfig::default();
+
+        let error = validate_apple_metal_initialization_request(&allocation, config).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidInitialization {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("WrappedForMetal")
+        ));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn initialization_rejects_future_strategy_for_phase_11() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let allocation = metal_texture_allocation_for_test(&plan);
+        let config = AppleMetalInitializationConfig {
+            strategy: InitializationStrategy::ExternalProducerFullWrite,
+            clear_color: ClearColor::default(),
+        };
+
+        let error = validate_apple_metal_initialization_request(&allocation, config).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidInitialization {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("MetalRenderPassClear")
+        ));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
     fn descriptor_consistency_passes_for_matching_metal_plan() {
         let plan = build_plan(
             BackendKind::Metal,
@@ -1534,7 +1907,7 @@ mod tests {
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     #[test]
-    fn readiness_can_only_be_ready_without_cpu_fallback() {
+    fn readiness_can_become_ready_after_initialization_without_cpu_fallback() {
         let plan = build_plan(
             BackendKind::Metal,
             PlatformKind::MacOS,
@@ -1542,7 +1915,7 @@ mod tests {
             TextureTimeFormat::Rgba8Unorm,
         );
         let mut allocation = metal_texture_allocation_for_test(&plan);
-        allocation.initialization = ResourceInitialization::Initialized;
+        record_apple_metal_initialization_complete(&mut allocation);
 
         let report = evaluate_apple_wgpu_wrap_readiness_from_preflight(&allocation, &plan, true);
 
@@ -1570,9 +1943,17 @@ mod tests {
     }
 
     #[test]
-    fn source_does_not_call_hal_texture_wrap_api() {
+    fn source_does_not_use_forbidden_phase_11_paths() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let forbidden = ["create_texture_from", "_hal"].concat();
+        let forbidden = [
+            ["create_texture_from", "_hal"].concat(),
+            ["glRead", "Pixels"].concat(),
+            ["copy_texture", "_to_buffer"].concat(),
+            ["map", "_async"].concat(),
+            ["from_gl", "_texture"].concat(),
+            ["import_gl", "_texture"].concat(),
+            ["pub struct ", "GlTextureId"].concat(),
+        ];
 
         for relative in [
             "src/lib.rs",
@@ -1583,7 +1964,12 @@ mod tests {
         ] {
             let source = std::fs::read_to_string(manifest_dir.join(relative)).unwrap();
 
-            assert!(!source.contains(&forbidden), "{relative} calls {forbidden}");
+            for forbidden in &forbidden {
+                assert!(
+                    !source.contains(forbidden),
+                    "{relative} contains forbidden Phase 11 path {forbidden}"
+                );
+            }
         }
     }
 
