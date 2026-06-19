@@ -102,27 +102,27 @@ only after the private submission has completed. It does not create windows,
 create surfaces, configure surfaces, read back pixels, or expose public wgpu
 accessors.
 
+Phase 24 adds the private Apple resource construction state model and
+orchestration boundary described in [apple-wgpu-wrap.md](apple-wgpu-wrap.md).
+The individual IOSurface, Metal texture, initialization, wgpu wrapping, and
+macOS GL target helpers already exist. Returning a single all-in-one
+constructed target aggregate is ADR-deferred until the Apple resource chain has
+a non-self-referential ownership model.
+
 Construction step state:
 
-1. Allocate IOSurface - implemented internally
-2. Create Metal texture from IOSurface - implemented internally
-3. Validate wgpu wrapping preflight - implemented internally
-4. Initialize GPU resource contents - implemented internally via Metal render pass clear
-5. Create wgpu-hal Metal texture wrapper - implemented internally
-6. Wrap with wgpu::Texture - implemented internally
-7. Plan GL write target - implemented internally as recipe/preflight
-8. Create macOS GL write target - implemented internally
-9. GL producer blit into target - implemented internally, marks pending wgpu sync
-10. GL-to-wgpu blocking synchronization - implemented internally
-11. Private wgpu read lease / TextureView - implemented internally
-12. Private sampled bind group package - implemented internally
-13. Private sampled render pipeline package - implemented internally
-14. Private render pass encoding into caller-provided output view - implemented internally
-15. Private command submission and blocking completion - implemented internally
-16. Private Apple frame orchestration - implemented internally
-17. Private surface acquisition and present - implemented internally
-18. Tao / window integration - future
-19. Public SharedTexture API - future
+1. Private Apple resource construction pipeline - implemented internally as state/contract, with the all-in-one returned aggregate ADR-deferred
+   1.1 Allocate IOSurface - implemented internally
+   1.2 Create Metal texture from IOSurface - implemented internally
+   1.3 Validate wgpu wrapping preflight - implemented internally
+   1.4 Initialize GPU resource contents - implemented internally via Metal render pass clear
+   1.5 Create wgpu-hal Metal texture wrapper - implemented internally
+   1.6 Wrap with wgpu::Texture - implemented internally
+   1.7 Create macOS GL write target - implemented internally
+2. Private Apple frame orchestration - implemented internally
+3. Private surface acquisition and present - implemented internally
+4. Tao / window integration - future
+5. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

@@ -932,6 +932,109 @@ impl SurfaceFrameReadinessReport {
     }
 }
 
+/// Diagnostic stage for backend-private resource construction.
+///
+/// A stage is not a GPU handle and does not imply public resource access.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceConstructionStage {
+    /// The construction pipeline has not started.
+    NotStarted,
+    /// The backend is validating the planned shared texture description.
+    PlanSharedTexture,
+    /// The backend is allocating native shared storage.
+    AllocateNativeStorage,
+    /// The backend is creating a native texture view over that storage.
+    CreateNativeTextureView,
+    /// The backend is initializing native texture contents.
+    InitializeNativeContents,
+    /// The backend is wrapping the initialized texture for wgpu.
+    WrapForWgpu,
+    /// The backend is creating the private GL write target.
+    CreateGlWriteTarget,
+    /// The private construction pipeline completed successfully.
+    Completed,
+    /// The private construction pipeline failed.
+    Failed,
+}
+
+/// Whether backend-private resource construction can start.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceConstructionReadiness {
+    /// All preflight requirements for private construction are met.
+    Ready,
+    /// One or more construction requirements are not yet met.
+    NotReady,
+}
+
+/// Backend-neutral report for private resource construction preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceConstructionReadinessReport {
+    /// Overall readiness after evaluating construction inputs.
+    pub readiness: ResourceConstructionReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Platform being evaluated.
+    pub platform: PlatformKind,
+    /// Whether the shared texture descriptor is valid.
+    pub descriptor_valid: bool,
+    /// Whether an interop plan is available.
+    pub interop_plan_available: bool,
+    /// Whether HAL access was available during planning.
+    pub hal_access_available: bool,
+    /// Whether current GL context evidence is available.
+    pub gl_context_current: bool,
+    /// Whether a native construction description is available.
+    pub construction_description_available: bool,
+    /// Whether the Apple IOSurface plan is available.
+    pub apple_iosurface_plan_available: bool,
+    /// Whether the Apple Metal texture plan is available.
+    pub apple_metal_texture_plan_available: bool,
+    /// Whether the Apple wgpu wrap preflight plan is available.
+    pub apple_wgpu_wrap_preflight_available: bool,
+    /// Whether the Apple GL target plan is available.
+    pub apple_gl_target_plan_available: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl ResourceConstructionReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: ResourceConstructionReadiness,
+        backend: BackendKind,
+        platform: PlatformKind,
+        descriptor_valid: bool,
+        interop_plan_available: bool,
+        hal_access_available: bool,
+        gl_context_current: bool,
+        construction_description_available: bool,
+        apple_iosurface_plan_available: bool,
+        apple_metal_texture_plan_available: bool,
+        apple_wgpu_wrap_preflight_available: bool,
+        apple_gl_target_plan_available: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            platform,
+            descriptor_valid,
+            interop_plan_available,
+            hal_access_available,
+            gl_context_current,
+            construction_description_available,
+            apple_iosurface_plan_available,
+            apple_metal_texture_plan_available,
+            apple_wgpu_wrap_preflight_available,
+            apple_gl_target_plan_available,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// Filter mode used by backend-private wgpu sampler plans.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1186,6 +1289,53 @@ impl SurfaceFrameConfig {
         }
 
         Ok(())
+    }
+}
+
+/// Backend-neutral configuration for private resource construction.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResourceConstructionConfig {
+    /// Native initialization strategy for the constructed resource.
+    pub initialization_strategy: InitializationStrategy,
+    /// Clear color used by the initial native contents write.
+    pub clear_color: ClearColor,
+}
+
+impl ResourceConstructionConfig {
+    /// Creates a private construction config.
+    pub const fn new(
+        initialization_strategy: InitializationStrategy,
+        clear_color: ClearColor,
+    ) -> Self {
+        Self {
+            initialization_strategy,
+            clear_color,
+        }
+    }
+
+    /// Validates construction configuration that does not depend on backend
+    /// private objects.
+    pub fn validate(&self) -> Result<(), TextureTimeError> {
+        if self.initialization_strategy != InitializationStrategy::MetalRenderPassClear {
+            return Err(TextureTimeError::InvalidResourceConstructionConfig {
+                reason: "private Apple construction requires MetalRenderPassClear initialization",
+            });
+        }
+
+        self.clear_color.validate(BackendKind::Metal).map_err(|_| {
+            TextureTimeError::InvalidResourceConstructionConfig {
+                reason: "private Apple construction clear color must be finite",
+            }
+        })
+    }
+}
+
+impl Default for ResourceConstructionConfig {
+    fn default() -> Self {
+        Self {
+            initialization_strategy: InitializationStrategy::MetalRenderPassClear,
+            clear_color: ClearColor::TRANSPARENT_BLACK,
+        }
     }
 }
 
@@ -1482,6 +1632,72 @@ impl SurfaceFrameOutcome {
             waited_for_completion: false,
             presented: false,
             frame_outcome,
+            final_sync_state,
+            final_access_state,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of one backend-private resource construction run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResourceConstructionOutcome {
+    /// Backend used by the construction pipeline.
+    pub backend: BackendKind,
+    /// Platform used by the construction pipeline.
+    pub platform: PlatformKind,
+    /// Whether the full private construction pipeline completed.
+    pub completed: bool,
+    /// Last stage reached by the construction pipeline.
+    pub last_stage: ResourceConstructionStage,
+    /// Final resource lifecycle after the run.
+    pub final_lifecycle: ResourceLifecycle,
+    /// Final resource ownership after the run.
+    pub final_ownership: ResourceOwnership,
+    /// Final initialization state after the run.
+    pub final_initialization: ResourceInitialization,
+    /// Final cross-API synchronization state after the run.
+    pub final_sync_state: CrossApiSyncState,
+    /// Final CPU-side access state after the run.
+    pub final_access_state: AccessState,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl ResourceConstructionOutcome {
+    /// Successful Phase 24 private Apple construction outcome.
+    pub const fn completed_macos_metal() -> Self {
+        Self {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            completed: true,
+            last_stage: ResourceConstructionStage::Completed,
+            final_lifecycle: ResourceLifecycle::WrappedForGl,
+            final_ownership: ResourceOwnership::TextureTimeOwned,
+            final_initialization: ResourceInitialization::Initialized,
+            final_sync_state: CrossApiSyncState::Clean,
+            final_access_state: AccessState::Idle,
+            supports_cpu_fallback: false,
+        }
+    }
+
+    /// Failed private Apple construction outcome for diagnostics and tests.
+    pub const fn failed_macos_metal(
+        last_stage: ResourceConstructionStage,
+        final_lifecycle: ResourceLifecycle,
+        final_ownership: ResourceOwnership,
+        final_initialization: ResourceInitialization,
+        final_sync_state: CrossApiSyncState,
+        final_access_state: AccessState,
+    ) -> Self {
+        Self {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            completed: false,
+            last_stage,
+            final_lifecycle,
+            final_ownership,
+            final_initialization,
             final_sync_state,
             final_access_state,
             supports_cpu_fallback: false,
@@ -2137,6 +2353,20 @@ pub enum TextureTimeError {
     },
     /// Backend-private surface frame configuration is invalid.
     InvalidSurfaceFrameConfig { reason: &'static str },
+    /// Backend-private resource construction cannot start.
+    ResourceConstructionUnavailable {
+        backend: BackendKind,
+        platform: PlatformKind,
+        reason: &'static str,
+    },
+    /// Backend-private resource construction failed at a known stage.
+    ResourceConstructionFailed {
+        backend: BackendKind,
+        stage: ResourceConstructionStage,
+        reason: &'static str,
+    },
+    /// Backend-private resource construction configuration is invalid.
+    InvalidResourceConstructionConfig { reason: &'static str },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -2531,6 +2761,29 @@ impl fmt::Display for TextureTimeError {
             Self::InvalidSurfaceFrameConfig { reason } => {
                 write!(f, "invalid surface frame config: {reason}")
             }
+            Self::ResourceConstructionUnavailable {
+                backend,
+                platform,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "resource construction unavailable for backend {backend:?} on platform {platform:?}: {reason}"
+                )
+            }
+            Self::ResourceConstructionFailed {
+                backend,
+                stage,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "resource construction failed for backend {backend:?} at stage {stage:?}: {reason}"
+                )
+            }
+            Self::InvalidResourceConstructionConfig { reason } => {
+                write!(f, "invalid resource construction config: {reason}")
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -2859,6 +3112,54 @@ mod tests {
     }
 
     #[test]
+    fn resource_construction_stage_and_readiness_are_explicit() {
+        assert_eq!(
+            ResourceConstructionStage::NotStarted,
+            ResourceConstructionStage::NotStarted
+        );
+        assert_eq!(
+            ResourceConstructionStage::Completed,
+            ResourceConstructionStage::Completed
+        );
+        assert_eq!(
+            ResourceConstructionReadiness::Ready,
+            ResourceConstructionReadiness::Ready
+        );
+    }
+
+    #[test]
+    fn resource_construction_readiness_report_does_not_enable_cpu_fallback() {
+        let report = ResourceConstructionReadinessReport::new(
+            ResourceConstructionReadiness::Ready,
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+        );
+
+        assert_eq!(report.readiness, ResourceConstructionReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.platform, PlatformKind::MacOS);
+        assert!(report.descriptor_valid);
+        assert!(report.interop_plan_available);
+        assert!(report.hal_access_available);
+        assert!(report.gl_context_current);
+        assert!(report.construction_description_available);
+        assert!(report.apple_iosurface_plan_available);
+        assert!(report.apple_metal_texture_plan_available);
+        assert!(report.apple_wgpu_wrap_preflight_available);
+        assert!(report.apple_gl_target_plan_available);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
     fn frame_pipeline_config_uses_conservative_defaults_and_validates() {
         let config =
             FramePipelineConfig::new(GlRect::new(0, 0, 64, 32), TextureTimeFormat::Bgra8Unorm);
@@ -2930,6 +3231,44 @@ mod tests {
             mismatch.validate().unwrap_err(),
             TextureTimeError::InvalidSurfaceFrameConfig { reason }
                 if reason.contains("must match")
+        ));
+    }
+
+    #[test]
+    fn resource_construction_config_uses_metal_clear_defaults_and_validates() {
+        let config = ResourceConstructionConfig::default();
+
+        assert_eq!(
+            config.initialization_strategy,
+            InitializationStrategy::MetalRenderPassClear
+        );
+        assert_eq!(config.clear_color, ClearColor::default());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn resource_construction_config_rejects_invalid_inputs() {
+        let wrong_strategy = ResourceConstructionConfig::new(
+            InitializationStrategy::NotPlanned,
+            ClearColor::default(),
+        );
+        assert!(matches!(
+            wrong_strategy.validate().unwrap_err(),
+            TextureTimeError::InvalidResourceConstructionConfig { reason }
+                if reason.contains("MetalRenderPassClear")
+        ));
+
+        let invalid_clear = ResourceConstructionConfig::new(
+            InitializationStrategy::MetalRenderPassClear,
+            ClearColor {
+                r: f64::NAN,
+                ..ClearColor::default()
+            },
+        );
+        assert!(matches!(
+            invalid_clear.validate().unwrap_err(),
+            TextureTimeError::InvalidResourceConstructionConfig { reason }
+                if reason.contains("finite")
         ));
     }
 
@@ -3049,6 +3388,42 @@ mod tests {
             outcome.final_sync_state,
             CrossApiSyncState::WgpuReadPendingGlSync
         );
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_success_outcome_is_completed_clean_idle() {
+        let outcome = ResourceConstructionOutcome::completed_macos_metal();
+
+        assert!(outcome.completed);
+        assert_eq!(outcome.last_stage, ResourceConstructionStage::Completed);
+        assert_eq!(outcome.final_lifecycle, ResourceLifecycle::WrappedForGl);
+        assert_eq!(outcome.final_ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(
+            outcome.final_initialization,
+            ResourceInitialization::Initialized
+        );
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_failure_outcome_preserves_failed_stage_and_state() {
+        let outcome = ResourceConstructionOutcome::failed_macos_metal(
+            ResourceConstructionStage::WrapForWgpu,
+            ResourceLifecycle::WrappedForMetal,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+            CrossApiSyncState::Clean,
+            AccessState::Idle,
+        );
+
+        assert!(!outcome.completed);
+        assert_eq!(outcome.last_stage, ResourceConstructionStage::WrapForWgpu);
+        assert_eq!(outcome.final_lifecycle, ResourceLifecycle::WrappedForMetal);
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
         assert_eq!(outcome.final_access_state, AccessState::Idle);
         assert!(!outcome.supports_cpu_fallback);
     }
@@ -3836,6 +4211,31 @@ mod tests {
         assert!(acquisition.to_string().contains("outdated surface"));
         assert!(present.to_string().contains("present failed"));
         assert!(invalid.to_string().contains("surface frame config"));
+    }
+
+    #[test]
+    fn resource_construction_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::ResourceConstructionUnavailable {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            reason: "safe ownership model is ADR-deferred",
+        };
+        let failed = TextureTimeError::ResourceConstructionFailed {
+            backend: BackendKind::Metal,
+            stage: ResourceConstructionStage::WrapForWgpu,
+            reason: "wgpu wrap preflight failed",
+        };
+        let invalid = TextureTimeError::InvalidResourceConstructionConfig {
+            reason: "clear color must be finite",
+        };
+
+        assert!(unavailable
+            .to_string()
+            .contains("resource construction unavailable"));
+        assert!(unavailable.to_string().contains("ADR-deferred"));
+        assert!(failed.to_string().contains("WrapForWgpu"));
+        assert!(failed.to_string().contains("wgpu wrap preflight failed"));
+        assert!(invalid.to_string().contains("resource construction config"));
     }
 
     #[test]

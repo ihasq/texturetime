@@ -257,3 +257,18 @@ Dropping the acquired SurfaceTexture without present is the failure path.
 texturetime does not own or configure the Surface in Phase 23.
 The caller remains responsible for surface creation, configuration, resize
 handling, and device/queue ownership.
+
+## construction pipeline invariant
+
+The construction pipeline must not bypass lower-level safety checks.
+It must construct IOSurface, Metal texture, wgpu wrapper, and GL target in the
+documented order.
+
+Construction success does not imply any frame has been rendered.
+It only establishes the private resource chain in a Clean, initialized, idle
+state.
+
+The construction pipeline must not use unsafe lifetime extension to return a
+resource chain.
+If the ownership graph cannot be represented safely, the phase must stop and
+document an ADR.

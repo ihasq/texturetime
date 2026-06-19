@@ -10,9 +10,11 @@ use texturetime_core::{
     FramePipelineConfig, FramePipelineOutcome, FramePipelineReadiness,
     FramePipelineReadinessReport, FramePipelineStage, GlBlitFilter, GlRect, GlWriteOutcome,
     GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath, PlatformKind,
-    ResourceInitialization, ResourceLifecycle, ResourceOwnership, SurfaceFrameConfig,
-    SurfaceFrameOutcome, SurfaceFrameReadiness, SurfaceFrameReadinessReport, TextureTimeError,
-    TextureTimeFormat, WgpuCommandSubmissionOutcome, WgpuCommandSubmissionReadiness,
+    ResourceConstructionConfig, ResourceConstructionOutcome, ResourceConstructionReadiness,
+    ResourceConstructionReadinessReport, ResourceConstructionStage, ResourceInitialization,
+    ResourceLifecycle, ResourceOwnership, SurfaceFrameConfig, SurfaceFrameOutcome,
+    SurfaceFrameReadiness, SurfaceFrameReadinessReport, TextureTimeError, TextureTimeFormat,
+    WgpuCommandSubmissionOutcome, WgpuCommandSubmissionReadiness,
     WgpuCommandSubmissionReadinessReport, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness,
     WgpuReadLeaseReadinessReport, WgpuReadPermit, WgpuRenderOutputLoadPolicy,
     WgpuRenderOutputStorePolicy, WgpuRenderPassEncodingOutcome, WgpuRenderPassEncodingReadiness,
@@ -441,6 +443,39 @@ impl AppleSurfaceFrameState {
             surface_format: TextureTimeFormat::Bgra8Unorm,
             output_view_created: true,
             present_planned: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleResourceConstructionState {
+    backend: BackendKind,
+    platform: PlatformKind,
+    descriptor_valid: bool,
+    interop_plan_available: bool,
+    hal_access_available: bool,
+    gl_context_current: bool,
+    construction_description_available: bool,
+    apple_iosurface_plan_available: bool,
+    apple_metal_texture_plan_available: bool,
+    apple_wgpu_wrap_preflight_available: bool,
+    apple_gl_target_plan_available: bool,
+}
+
+impl AppleResourceConstructionState {
+    fn ready() -> Self {
+        Self {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            descriptor_valid: true,
+            interop_plan_available: true,
+            hal_access_available: true,
+            gl_context_current: true,
+            construction_description_available: true,
+            apple_iosurface_plan_available: true,
+            apple_metal_texture_plan_available: true,
+            apple_wgpu_wrap_preflight_available: true,
+            apple_gl_target_plan_available: true,
         }
     }
 }
@@ -1351,6 +1386,117 @@ fn map_surface_frame_acquisition_failure(
 
     TextureTimeError::SurfaceFrameAcquisitionFailed {
         backend: BackendKind::Metal,
+        reason,
+    }
+}
+
+fn evaluate_apple_resource_construction_readiness_from_state(
+    state: AppleResourceConstructionState,
+) -> ResourceConstructionReadinessReport {
+    let ready = state.backend == BackendKind::Metal
+        && state.platform == PlatformKind::MacOS
+        && state.descriptor_valid
+        && state.interop_plan_available
+        && state.hal_access_available
+        && state.gl_context_current
+        && state.construction_description_available
+        && state.apple_iosurface_plan_available
+        && state.apple_metal_texture_plan_available
+        && state.apple_wgpu_wrap_preflight_available
+        && state.apple_gl_target_plan_available;
+    let readiness = if ready {
+        ResourceConstructionReadiness::Ready
+    } else {
+        ResourceConstructionReadiness::NotReady
+    };
+
+    ResourceConstructionReadinessReport::new(
+        readiness,
+        state.backend,
+        state.platform,
+        state.descriptor_valid,
+        state.interop_plan_available,
+        state.hal_access_available,
+        state.gl_context_current,
+        state.construction_description_available,
+        state.apple_iosurface_plan_available,
+        state.apple_metal_texture_plan_available,
+        state.apple_wgpu_wrap_preflight_available,
+        state.apple_gl_target_plan_available,
+    )
+}
+
+fn validate_apple_resource_construction_readiness_report(
+    report: &ResourceConstructionReadinessReport,
+) -> Result<(), TextureTimeError> {
+    if report.readiness != ResourceConstructionReadiness::Ready {
+        return Err(TextureTimeError::ResourceConstructionUnavailable {
+            backend: report.backend,
+            platform: report.platform,
+            reason: "private Apple resource construction requires Ready preflight",
+        });
+    }
+
+    if report.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private Apple resource construction must not enable CPU fallback",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_resource_construction_config(
+    config: ResourceConstructionConfig,
+) -> Result<(), TextureTimeError> {
+    config.validate()
+}
+
+fn successful_resource_construction_outcome() -> ResourceConstructionOutcome {
+    ResourceConstructionOutcome::completed_macos_metal()
+}
+
+fn resource_construction_failure_outcome(
+    stage: ResourceConstructionStage,
+) -> ResourceConstructionOutcome {
+    let (final_lifecycle, final_initialization) = match stage {
+        ResourceConstructionStage::AllocateNativeStorage
+        | ResourceConstructionStage::CreateNativeTextureView => (
+            ResourceLifecycle::Planned,
+            ResourceInitialization::Uninitialized,
+        ),
+        ResourceConstructionStage::InitializeNativeContents => (
+            ResourceLifecycle::WrappedForMetal,
+            ResourceInitialization::Uninitialized,
+        ),
+        ResourceConstructionStage::WrapForWgpu => (
+            ResourceLifecycle::WrappedForMetal,
+            ResourceInitialization::Initialized,
+        ),
+        ResourceConstructionStage::CreateGlWriteTarget => (
+            ResourceLifecycle::WrappedForWgpu,
+            ResourceInitialization::Initialized,
+        ),
+        _ => (ResourceLifecycle::Planned, ResourceInitialization::Unknown),
+    };
+
+    ResourceConstructionOutcome::failed_macos_metal(
+        stage,
+        final_lifecycle,
+        ResourceOwnership::TextureTimeOwned,
+        final_initialization,
+        CrossApiSyncState::Clean,
+        AccessState::Idle,
+    )
+}
+
+fn resource_construction_stage_error(
+    stage: ResourceConstructionStage,
+    reason: &'static str,
+) -> TextureTimeError {
+    TextureTimeError::ResourceConstructionFailed {
+        backend: BackendKind::Metal,
+        stage,
         reason,
     }
 }
@@ -3099,6 +3245,82 @@ pub(crate) fn run_private_macos_apple_surface_frame(
     Ok(successful_surface_frame_outcome(frame_outcome))
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn resource_construction_state_from_build_plan(
+    plan: &crate::Wgpu29BuildPlan,
+    gl_context_current: bool,
+) -> AppleResourceConstructionState {
+    let descriptor_valid = plan.descriptor.validate().is_ok();
+    let interop_plan_available = plan.interop.backend == BackendKind::Metal
+        && plan.interop.platform == PlatformKind::MacOS
+        && plan.interop.path == InteropPath::MetalIoSurface;
+    let hal_access_available = plan.hal.backend == BackendKind::Metal && plan.hal.available;
+    let construction_description_available = plan.describe_native_construction().is_ok();
+    let apple_iosurface_plan_available =
+        super::metal::plan_apple_iosurface_descriptor(plan).is_ok();
+    let apple_metal_texture_plan_available = super::metal::plan_apple_iosurface_descriptor(plan)
+        .and_then(|descriptor| super::metal::plan_metal_texture_descriptor(&descriptor))
+        .is_ok();
+    let apple_wgpu_wrap_preflight_available = plan.ownership == ResourceOwnership::TextureTimeOwned
+        && plan.lifecycle == ResourceLifecycle::Planned
+        && plan.synchronization == plan_synchronization(InteropPath::MetalIoSurface)
+        && !plan.synchronization.supports_cpu_fallback;
+    let apple_gl_target_plan_available = describe_apple_gl_write_target_recipe_from_inspection(
+        AppleWgpuTextureInspection::new(
+            plan.texture.size.width,
+            plan.texture.size.height,
+            plan.descriptor.format,
+            ResourceLifecycle::WrappedForWgpu,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+        ),
+        PlatformKind::MacOS,
+    )
+    .is_ok();
+
+    AppleResourceConstructionState {
+        backend: plan.interop.backend,
+        platform: plan.interop.platform,
+        descriptor_valid,
+        interop_plan_available,
+        hal_access_available,
+        gl_context_current,
+        construction_description_available,
+        apple_iosurface_plan_available,
+        apple_metal_texture_plan_available,
+        apple_wgpu_wrap_preflight_available,
+        apple_gl_target_plan_available,
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn evaluate_private_macos_apple_resource_construction_readiness(
+    plan: &crate::Wgpu29BuildPlan,
+    gl_context_current: bool,
+) -> ResourceConstructionReadinessReport {
+    evaluate_apple_resource_construction_readiness_from_state(
+        resource_construction_state_from_build_plan(plan, gl_context_current),
+    )
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn construct_private_macos_apple_gl_wgpu_target(
+    _adapter: &crate::Wgpu29Adapter<'_>,
+    build_plan: &crate::Wgpu29BuildPlan,
+    _gl: &texturetime_gleam::GleamGlContext<'_>,
+    config: ResourceConstructionConfig,
+) -> Result<ResourceConstructionOutcome, TextureTimeError> {
+    validate_resource_construction_config(config)?;
+    let report = evaluate_private_macos_apple_resource_construction_readiness(build_plan, true);
+    validate_apple_resource_construction_readiness_report(&report)?;
+
+    Err(TextureTimeError::ResourceConstructionUnavailable {
+        backend: BackendKind::Metal,
+        platform: PlatformKind::MacOS,
+        reason: "safe Apple resource chain ownership is ADR-deferred",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4433,6 +4655,81 @@ mod tests {
     }
 
     #[test]
+    fn resource_construction_readiness_rejects_invalid_descriptor() {
+        let mut state = AppleResourceConstructionState::ready();
+        state.descriptor_valid = false;
+
+        let report = evaluate_apple_resource_construction_readiness_from_state(state);
+
+        assert_eq!(report.readiness, ResourceConstructionReadiness::NotReady);
+        assert!(!report.descriptor_valid);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_readiness_rejects_unavailable_hal_access() {
+        let mut state = AppleResourceConstructionState::ready();
+        state.hal_access_available = false;
+
+        let report = evaluate_apple_resource_construction_readiness_from_state(state);
+
+        assert_eq!(report.readiness, ResourceConstructionReadiness::NotReady);
+        assert!(!report.hal_access_available);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_readiness_rejects_missing_gl_context_evidence() {
+        let mut state = AppleResourceConstructionState::ready();
+        state.gl_context_current = false;
+
+        let report = evaluate_apple_resource_construction_readiness_from_state(state);
+
+        assert_eq!(report.readiness, ResourceConstructionReadiness::NotReady);
+        assert!(!report.gl_context_current);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_readiness_is_ready_for_valid_private_inputs() {
+        let report = evaluate_apple_resource_construction_readiness_from_state(
+            AppleResourceConstructionState::ready(),
+        );
+
+        assert_eq!(report.readiness, ResourceConstructionReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.platform, PlatformKind::MacOS);
+        assert!(report.descriptor_valid);
+        assert!(report.interop_plan_available);
+        assert!(report.hal_access_available);
+        assert!(report.gl_context_current);
+        assert!(report.construction_description_available);
+        assert!(report.apple_iosurface_plan_available);
+        assert!(report.apple_metal_texture_plan_available);
+        assert!(report.apple_wgpu_wrap_preflight_available);
+        assert!(report.apple_gl_target_plan_available);
+        assert!(!report.supports_cpu_fallback);
+        validate_apple_resource_construction_readiness_report(&report).unwrap();
+    }
+
+    #[test]
+    fn resource_construction_config_validation_uses_metal_clear() {
+        validate_resource_construction_config(ResourceConstructionConfig::default()).unwrap();
+
+        let error = validate_resource_construction_config(ResourceConstructionConfig::new(
+            texturetime_core::InitializationStrategy::ExternalProducerFullWrite,
+            texturetime_core::ClearColor::default(),
+        ))
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidResourceConstructionConfig { reason }
+                if reason.contains("MetalRenderPassClear")
+        ));
+    }
+
+    #[test]
     fn surface_frame_config_validation_rejects_invalid_private_frame() {
         let frame =
             FramePipelineConfig::new(GlRect::new(0, 0, 0, 32), TextureTimeFormat::Bgra8Unorm);
@@ -4536,6 +4833,101 @@ mod tests {
         );
         assert_eq!(outcome.final_access_state, AccessState::Idle);
         assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_success_outcome_records_completed_clean_idle() {
+        let outcome = successful_resource_construction_outcome();
+
+        assert!(outcome.completed);
+        assert_eq!(outcome.last_stage, ResourceConstructionStage::Completed);
+        assert_eq!(outcome.final_lifecycle, ResourceLifecycle::WrappedForGl);
+        assert_eq!(outcome.final_ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(
+            outcome.final_initialization,
+            ResourceInitialization::Initialized
+        );
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_failure_semantics_record_failed_stage() {
+        let allocation =
+            resource_construction_failure_outcome(ResourceConstructionStage::AllocateNativeStorage);
+        assert!(!allocation.completed);
+        assert_eq!(
+            allocation.last_stage,
+            ResourceConstructionStage::AllocateNativeStorage
+        );
+
+        let metal_texture = resource_construction_failure_outcome(
+            ResourceConstructionStage::CreateNativeTextureView,
+        );
+        assert_eq!(
+            metal_texture.last_stage,
+            ResourceConstructionStage::CreateNativeTextureView
+        );
+
+        let initialization = resource_construction_failure_outcome(
+            ResourceConstructionStage::InitializeNativeContents,
+        );
+        assert_eq!(
+            initialization.last_stage,
+            ResourceConstructionStage::InitializeNativeContents
+        );
+        assert_eq!(
+            initialization.final_initialization,
+            ResourceInitialization::Uninitialized
+        );
+
+        let wrap = resource_construction_failure_outcome(ResourceConstructionStage::WrapForWgpu);
+        assert_eq!(wrap.last_stage, ResourceConstructionStage::WrapForWgpu);
+        assert_eq!(wrap.final_lifecycle, ResourceLifecycle::WrappedForMetal);
+
+        let gl_target =
+            resource_construction_failure_outcome(ResourceConstructionStage::CreateGlWriteTarget);
+        assert_eq!(
+            gl_target.last_stage,
+            ResourceConstructionStage::CreateGlWriteTarget
+        );
+        assert_eq!(gl_target.final_lifecycle, ResourceLifecycle::WrappedForWgpu);
+        assert_eq!(gl_target.final_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(gl_target.final_access_state, AccessState::Idle);
+        assert!(!gl_target.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn resource_construction_stage_error_is_backend_neutral() {
+        let error = resource_construction_stage_error(
+            ResourceConstructionStage::CreateGlWriteTarget,
+            "GL target creation failed",
+        );
+
+        assert!(matches!(
+            error,
+            TextureTimeError::ResourceConstructionFailed {
+                backend: BackendKind::Metal,
+                stage: ResourceConstructionStage::CreateGlWriteTarget,
+                reason: "GL target creation failed",
+            }
+        ));
+    }
+
+    #[test]
+    fn adr_documents_resource_chain_ownership_blocker() {
+        let adr = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/adr/0008-apple-resource-chain-ownership.md"),
+        )
+        .expect("Phase 24 ownership ADR must be readable");
+
+        assert!(adr.contains("Current resource ownership graph"));
+        assert!(adr.contains("self-referential"));
+        assert!(adr.contains("unsafe lifetime extension"));
+        assert!(adr.contains("raw IOSurface, Metal, GL, and wgpu handles private"));
+        assert!(adr.contains("public facade still exposes no IOSurface"));
     }
 
     #[test]
@@ -4931,20 +5323,20 @@ mod tests {
             [".fence", "_sync"].concat(),
             [".client", "_wait_sync"].concat(),
             [".delete", "_sync"].concat(),
-            bind_group_layout_token,
-            sampler_token,
-            bind_group_token,
-            render_pipeline_token,
-            pipeline_layout_token,
-            shader_module_token,
-            command_encoder_token,
-            command_encoder_finish_token,
-            method_submit_token,
-            device_poll_token,
-            render_pass_begin_token,
-            set_pipeline_token,
-            set_bind_group_token,
-            draw_token,
+            bind_group_layout_token.clone(),
+            sampler_token.clone(),
+            bind_group_token.clone(),
+            render_pipeline_token.clone(),
+            pipeline_layout_token.clone(),
+            shader_module_token.clone(),
+            command_encoder_token.clone(),
+            command_encoder_finish_token.clone(),
+            method_submit_token.clone(),
+            device_poll_token.clone(),
+            render_pass_begin_token.clone(),
+            set_pipeline_token.clone(),
+            set_bind_group_token.clone(),
+            draw_token.clone(),
         ] {
             assert!(
                 !orchestration.contains(&forbidden),
@@ -4956,7 +5348,9 @@ mod tests {
             .find("pub(crate) fn run_private_macos_apple_surface_frame")
             .expect("Phase 23 private surface frame helper must exist");
         let surface_end = apple_gl[surface_start..]
-            .find("\n}\n\n#[cfg(test)]")
+            .find(
+                "\n}\n\n#[cfg(all(target_os = \"macos\", feature = \"apple-gl-gleam\"))]\nfn resource_construction_state_from_build_plan",
+            )
             .map(|offset| surface_start + offset)
             .expect("Phase 23 private surface frame helper end marker must exist");
         let surface_helper = &apple_gl[surface_start..surface_end];
@@ -4979,6 +5373,60 @@ mod tests {
                 !surface_helper.contains(&forbidden),
                 "surface helper directly contains forbidden low-level operation {forbidden}"
             );
+        }
+
+        let construction_start = apple_gl
+            .find("pub(crate) fn construct_private_macos_apple_gl_wgpu_target")
+            .expect("Phase 24 private construction boundary must exist");
+        let construction_end = apple_gl[construction_start..]
+            .find("\n}\n\n#[cfg(test)]")
+            .map(|offset| construction_start + offset)
+            .expect("Phase 24 private construction boundary end marker must exist");
+        let construction = &apple_gl[construction_start..construction_end];
+        assert!(construction.contains("ResourceConstructionUnavailable"));
+        assert!(construction.contains("ADR-deferred"));
+        for forbidden in [
+            "IOSurfaceRef::new".to_owned(),
+            "newTextureWithDescriptor_iosurface_plane".to_owned(),
+            ["create_texture", "_from_hal"].concat(),
+            "CGLTexImageIOSurface2D".to_owned(),
+            [".gen", "_textures("].concat(),
+            [".gen", "_framebuffers("].concat(),
+            [".framebuffer", "_texture"].concat(),
+            [".blit", "_framebuffer"].concat(),
+            [".fence", "_sync"].concat(),
+            [".client", "_wait_sync"].concat(),
+            [".delete", "_sync"].concat(),
+            bind_group_layout_token,
+            sampler_token,
+            bind_group_token,
+            render_pipeline_token,
+            pipeline_layout_token,
+            shader_module_token,
+            command_encoder_token,
+            command_encoder_finish_token,
+            method_submit_token,
+            device_poll_token,
+            render_pass_begin_token,
+            set_pipeline_token,
+            set_bind_group_token,
+            draw_token,
+            surface_acquire_token,
+            present_token,
+        ] {
+            assert!(
+                !construction.contains(&forbidden),
+                "construction boundary directly contains forbidden operation {forbidden}"
+            );
+        }
+
+        for forbidden in [
+            ["std::mem::", "transmute"].concat(),
+            ["Box::", "leak"].concat(),
+            ["static ", "mut"].concat(),
+            ["OnceCell<&", "'static"].concat(),
+        ] {
+            assert!(!apple_gl.contains(&forbidden));
         }
     }
 

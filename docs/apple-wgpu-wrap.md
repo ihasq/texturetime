@@ -243,3 +243,29 @@ It does not expose SurfaceTexture or wgpu objects publicly.
 If frame pipeline execution fails after surface acquisition, the frame is not
 presented. The acquired SurfaceTexture is dropped without present, and the
 resource state follows the private frame pipeline failure semantics.
+
+## Phase 24 Private Apple Resource Construction
+
+Phase 24 orchestrates private construction of the Apple resource chain.
+
+The intended construction pipeline:
+
+1. plans and validates the Metal / IOSurface path
+2. allocates IOSurface
+3. creates IOSurface-backed Metal texture
+4. initializes it with a Metal clear
+5. wraps it privately as wgpu::Texture
+6. creates the private macOS GL write target
+
+It does not render a frame.
+It does not acquire or present a surface.
+It does not expose any wgpu, GL, Metal, or IOSurface handles publicly.
+
+Construction success would mean the private resource chain is ready for a
+future private frame pipeline. It is still not a public SharedTexture API.
+
+Phase 24 fixes the state model, readiness model, config, outcome, failure
+semantics, and guardrails. Returning a single owned target aggregate is
+ADR-deferred in `docs/adr/0008-apple-resource-chain-ownership.md` because the
+current GL target borrows the private wgpu allocation, and constructing an
+all-in-one owner would otherwise require a self-referential shape.
