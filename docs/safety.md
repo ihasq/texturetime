@@ -100,3 +100,13 @@ wgpu TextureDescriptor.
 
 Creating an MTLTexture does not make the resource usable by wgpu.
 It only advances the Apple backend lifecycle to WrappedForMetal.
+
+## wgpu wrapping invariant
+
+A backend-native texture must not be passed to create_texture_from_hal until
+device identity, descriptor consistency, resource initialization, lifetime, and
+synchronization requirements have all been satisfied.
+
+Uninitialized IOSurface-backed textures are not wgpu-safe.
+A successful Metal texture creation is not sufficient proof that the resource
+may be wrapped by wgpu.

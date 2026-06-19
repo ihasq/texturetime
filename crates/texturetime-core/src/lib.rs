@@ -150,6 +150,73 @@ pub enum ResourceLifecycle {
     Poisoned,
 }
 
+/// GPU resource contents initialization state.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceInitialization {
+    /// The resource contents have not been initialized.
+    Uninitialized,
+    /// The resource contents have been initialized by a backend-defined path.
+    Initialized,
+    /// Initialization state has not been established.
+    Unknown,
+}
+
+/// Whether a backend-private native resource is ready for future wgpu wrapping.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuWrapReadiness {
+    /// All preflight requirements for wrapping have been satisfied.
+    Ready,
+    /// One or more preflight requirements are not yet satisfied.
+    NotReady,
+}
+
+/// Backend-neutral report for future wgpu wrapping preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuWrapReadinessReport {
+    /// Overall readiness after evaluating all preflight inputs.
+    pub readiness: WgpuWrapReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Current resource lifecycle.
+    pub lifecycle: ResourceLifecycle,
+    /// Current resource contents initialization state.
+    pub initialization: ResourceInitialization,
+    /// Whether the wgpu descriptor matches the backend-native descriptor.
+    pub descriptor_matches: bool,
+    /// Whether the backend-native object is tied to the same internal device.
+    pub device_identity_confirmed: bool,
+    /// Whether a backend synchronization path has been planned.
+    pub synchronization_planned: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuWrapReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback contract.
+    pub const fn new(
+        readiness: WgpuWrapReadiness,
+        backend: BackendKind,
+        lifecycle: ResourceLifecycle,
+        initialization: ResourceInitialization,
+        descriptor_matches: bool,
+        device_identity_confirmed: bool,
+        synchronization_planned: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            lifecycle,
+            initialization,
+            descriptor_matches,
+            device_identity_confirmed,
+            synchronization_planned,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// CPU-side access state for GL writes and wgpu reads.
 ///
 /// This models API access ordering only. It is not GPU synchronization.
@@ -592,6 +659,23 @@ pub enum TextureTimeError {
         resource: &'static str,
         reason: &'static str,
     },
+    /// Future wgpu wrapping preflight failed before texture creation.
+    WgpuWrapPreflightFailed {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// A backend-native resource has not been initialized for wgpu observation.
+    UninitializedResource {
+        backend: BackendKind,
+        resource: &'static str,
+    },
+    /// Backend-native and wgpu descriptors do not match.
+    DescriptorMismatch {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Device identity could not be confirmed for future wgpu wrapping.
+    DeviceIdentityUnconfirmed { backend: BackendKind },
 }
 
 impl fmt::Display for TextureTimeError {
@@ -669,6 +753,24 @@ impl fmt::Display for TextureTimeError {
                     "native wrap failed for {resource} on backend {backend:?}: {reason}"
                 )
             }
+            Self::WgpuWrapPreflightFailed { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu wrap preflight failed for backend {backend:?}: {reason}"
+                )
+            }
+            Self::UninitializedResource { backend, resource } => {
+                write!(
+                    f,
+                    "uninitialized native resource for backend {backend:?}: {resource}"
+                )
+            }
+            Self::DescriptorMismatch { backend, reason } => {
+                write!(f, "descriptor mismatch for backend {backend:?}: {reason}")
+            }
+            Self::DeviceIdentityUnconfirmed { backend } => {
+                write!(f, "device identity is unconfirmed for backend: {backend:?}")
+            }
         }
     }
 }
@@ -739,6 +841,22 @@ mod tests {
         let capabilities = capabilities_for_backend(BackendKind::Dx12);
 
         assert!(!capabilities.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn readiness_report_does_not_enable_cpu_fallback() {
+        let report = WgpuWrapReadinessReport::new(
+            WgpuWrapReadiness::NotReady,
+            BackendKind::Metal,
+            ResourceLifecycle::WrappedForMetal,
+            ResourceInitialization::Uninitialized,
+            true,
+            false,
+            true,
+        );
+
+        assert_eq!(report.readiness, WgpuWrapReadiness::NotReady);
+        assert!(!report.supports_cpu_fallback);
     }
 
     #[test]
@@ -1014,6 +1132,30 @@ mod tests {
         assert!(message.contains("native wrap failed"));
         assert!(message.contains("Metal"));
         assert!(message.contains("MTLTexture"));
+    }
+
+    #[test]
+    fn wgpu_wrap_preflight_errors_display_backend_neutral_context() {
+        let preflight = TextureTimeError::WgpuWrapPreflightFailed {
+            backend: BackendKind::Metal,
+            reason: "resource is not ready",
+        };
+        let uninitialized = TextureTimeError::UninitializedResource {
+            backend: BackendKind::Metal,
+            resource: "MTLTexture",
+        };
+        let mismatch = TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "format mismatch",
+        };
+        let identity = TextureTimeError::DeviceIdentityUnconfirmed {
+            backend: BackendKind::Metal,
+        };
+
+        assert!(preflight.to_string().contains("wgpu wrap preflight"));
+        assert!(uninitialized.to_string().contains("uninitialized"));
+        assert!(mismatch.to_string().contains("format mismatch"));
+        assert!(identity.to_string().contains("unconfirmed"));
     }
 
     #[test]

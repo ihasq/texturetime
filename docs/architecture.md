@@ -150,6 +150,8 @@ Backend implementation boundaries are described in
 [backend-contract.md](backend-contract.md).
 The Apple Metal / IOSurface recipe scaffold is described in
 [apple-metal.md](apple-metal.md).
+Apple wgpu wrapping preflight is described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md).
 
 ## Phase 6 backend contract flow
 
@@ -242,3 +244,27 @@ NotImplemented for wgpu wrapping, GL wrapping, and GPU synchronization
 AppleMetalTextureAllocation is a backend-private owner for an IOSurface-backed
 Metal texture view. It is not exposed through the public API and is not a usable
 SharedTexture.
+
+## Phase 10 Apple wgpu wrapping preflight flow
+
+```text
+private AppleMetalTextureAllocation
+  |
+  v
+descriptor consistency check
+  |
+  v
+Metal device identity check
+  |
+  v
+ResourceInitialization check
+  |
+  v
+WgpuWrapReadinessReport = NotReady until initialized
+  |
+  v
+NotImplemented for create_texture_from_hal and wgpu::Texture creation
+```
+
+The preflight report is not a wgpu texture creation step. It only records the
+proof that future wrapping must satisfy.

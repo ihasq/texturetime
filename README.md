@@ -57,6 +57,8 @@ Backend implementation boundaries are documented in
 [docs/backend-contract.md](docs/backend-contract.md).
 The first planned Apple backend recipe is documented in
 [docs/apple-metal.md](docs/apple-metal.md).
+Apple wgpu wrapping preflight is documented in
+[docs/apple-wgpu-wrap.md](docs/apple-wgpu-wrap.md).
 Phase 3 defines the boundaries and probes needed before backend-specific
 resource sharing can be implemented.
 

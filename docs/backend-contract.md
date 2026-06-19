@@ -27,8 +27,14 @@ native resource.
 Such wrappers must remain private until a backend-neutral SharedTexture
 abstraction is complete.
 
+Backend-private API-specific wrappers must pass a wrapping preflight before
+being exposed to wgpu.
+The preflight is not a wgpu texture creation step.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
+Apple wgpu wrapping preflight is documented in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md).
 
 A construction description is not runtime capability proof. Runtime extension
 probing is a later phase.

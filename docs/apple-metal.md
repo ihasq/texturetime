@@ -27,14 +27,20 @@ It does not create a GL write target.
 It does not establish GPU synchronization.
 The Metal texture remains a private backend implementation detail.
 
+Phase 10 adds the Apple wgpu wrapping preflight contract described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md).
+It does not create wgpu::Texture and does not call create_texture_from_hal.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
 2. Create Metal texture from IOSurface - implemented internally
-3. Create wgpu-hal Metal texture wrapper - future
-4. Wrap with wgpu::Texture - future
-5. Create GL write target - future
-6. Establish GPU synchronization - future
+3. Validate wgpu wrapping preflight - implemented internally
+4. Initialize GPU resource contents - future
+5. Create wgpu-hal Metal texture wrapper - future
+6. Wrap with wgpu::Texture - future
+7. Create GL write target - future
+8. Establish GPU synchronization - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

@@ -3,8 +3,9 @@
 use core::fmt;
 
 use texturetime_core::{
-    plan_synchronization, BackendKind, InteropPath, PlatformKind, ResourceLifecycle,
-    ResourceOwnership, TextureTimeError, TextureTimeFormat,
+    plan_synchronization, BackendKind, InteropPath, PlatformKind, ResourceInitialization,
+    ResourceLifecycle, ResourceOwnership, TextureTimeError, TextureTimeFormat, WgpuWrapReadiness,
+    WgpuWrapReadinessReport,
 };
 
 use super::{BackendDriver, NativeConstructionPlan};
@@ -34,8 +35,9 @@ mod apple {
 
     use super::{
         plan_iosurface_properties, validate_metal_texture_descriptor_plan,
-        AppleMetalIoSurfaceDescriptor, AppleMetalPixelFormat, AppleMetalStorageMode,
-        AppleMetalTextureDescriptorPlan, AppleMetalTextureType, AppleMetalTextureUsage,
+        AppleMetalDeviceIdentity, AppleMetalIoSurfaceDescriptor, AppleMetalPixelFormat,
+        AppleMetalStorageMode, AppleMetalTextureDescriptorPlan, AppleMetalTextureType,
+        AppleMetalTextureUsage,
     };
 
     pub(super) type RetainedIoSurface = CFRetained<IOSurfaceRef>;
@@ -165,6 +167,12 @@ mod apple {
             })
     }
 
+    pub(super) fn device_identity(
+        device: &ProtocolObject<dyn MTLDevice>,
+    ) -> AppleMetalDeviceIdentity {
+        AppleMetalDeviceIdentity(device as *const _ as *const () as usize)
+    }
+
     fn map_mtl_pixel_format(format: AppleMetalPixelFormat) -> MTLPixelFormat {
         match format {
             AppleMetalPixelFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
@@ -288,11 +296,23 @@ pub(crate) struct AppleMetalTextureDescriptorPlan {
     pub(crate) array_length: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AppleMetalDeviceIdentity(usize);
+
+impl AppleMetalDeviceIdentity {
+    #[cfg(all(test, not(any(target_os = "macos", target_os = "ios"))))]
+    const fn for_test(value: usize) -> Self {
+        Self(value)
+    }
+}
+
 /// Future Apple construction steps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AppleMetalConstructionStep {
     AllocateIoSurface,
     CreateMetalTextureFromIoSurface,
+    ValidateWgpuWrappingPreflight,
+    InitializeGpuResourceContents,
     CreateHalMetalTexture,
     WrapWithWgpuTexture,
     CreateGlWriteTarget,
@@ -347,8 +367,10 @@ pub(crate) struct AppleMetalTextureAllocation {
     iosurface: AppleIoSurfaceAllocation,
     descriptor: AppleMetalIoSurfaceDescriptor,
     texture_descriptor: AppleMetalTextureDescriptorPlan,
+    device_identity: AppleMetalDeviceIdentity,
     lifecycle: ResourceLifecycle,
     ownership: ResourceOwnership,
+    initialization: ResourceInitialization,
 }
 
 impl fmt::Debug for AppleMetalTextureAllocation {
@@ -359,6 +381,7 @@ impl fmt::Debug for AppleMetalTextureAllocation {
             .field("iosurface_lifecycle", &self.iosurface.lifecycle)
             .field("lifecycle", &self.lifecycle)
             .field("ownership", &self.ownership)
+            .field("initialization", &self.initialization)
             .finish_non_exhaustive()
     }
 }
@@ -630,6 +653,185 @@ pub(crate) const fn lifecycle_after_metal_texture_wrap() -> ResourceLifecycle {
     ResourceLifecycle::WrappedForMetal
 }
 
+#[allow(dead_code)]
+fn map_apple_pixel_format_to_wgpu(format: AppleMetalPixelFormat) -> wgpu::TextureFormat {
+    match format {
+        AppleMetalPixelFormat::Rgba8Unorm => wgpu::TextureFormat::Rgba8Unorm,
+        AppleMetalPixelFormat::Bgra8Unorm => wgpu::TextureFormat::Bgra8Unorm,
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_apple_wgpu_descriptor_consistency(
+    allocation: &AppleMetalTextureAllocation,
+    plan: &crate::Wgpu29BuildPlan,
+) -> Result<(), TextureTimeError> {
+    if plan.interop.backend != BackendKind::Metal {
+        return Err(TextureTimeError::BackendMismatch {
+            expected: BackendKind::Metal,
+            actual: plan.interop.backend,
+        });
+    }
+
+    if plan.interop.path != InteropPath::MetalIoSurface {
+        return Err(TextureTimeError::InteropPlanUnavailable {
+            backend: plan.interop.backend,
+            platform: plan.interop.platform,
+            reason: "Apple wgpu wrap preflight requires MetalIoSurface",
+        });
+    }
+
+    if allocation.lifecycle != ResourceLifecycle::WrappedForMetal {
+        return Err(TextureTimeError::WgpuWrapPreflightFailed {
+            backend: BackendKind::Metal,
+            reason: "Apple Metal allocation must be WrappedForMetal before wgpu preflight",
+        });
+    }
+
+    if allocation.ownership != ResourceOwnership::TextureTimeOwned {
+        return Err(TextureTimeError::WgpuWrapPreflightFailed {
+            backend: BackendKind::Metal,
+            reason: "Apple wgpu wrap preflight requires texturetime-owned resources",
+        });
+    }
+
+    if plan.texture.size.width != allocation.texture_descriptor.width {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu width does not match Metal texture descriptor",
+        });
+    }
+
+    if plan.texture.size.height != allocation.texture_descriptor.height {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu height does not match Metal texture descriptor",
+        });
+    }
+
+    if plan.texture.size.depth_or_array_layers != 1 {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu depth_or_array_layers must be 1",
+        });
+    }
+
+    if plan.texture.mip_level_count != allocation.texture_descriptor.mipmap_level_count {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu mip level count does not match Metal texture descriptor",
+        });
+    }
+
+    if plan.texture.sample_count != allocation.texture_descriptor.sample_count {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu sample count does not match Metal texture descriptor",
+        });
+    }
+
+    if plan.texture.dimension != wgpu::TextureDimension::D2 {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu texture dimension must be D2",
+        });
+    }
+
+    if plan.texture.format
+        != map_apple_pixel_format_to_wgpu(allocation.texture_descriptor.pixel_format)
+    {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu format does not match Metal texture descriptor",
+        });
+    }
+
+    if !plan
+        .texture
+        .usage
+        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+    {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "wgpu usage must include TEXTURE_BINDING",
+        });
+    }
+
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn confirm_apple_metal_device_identity(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    allocation: &AppleMetalTextureAllocation,
+) -> Result<(), TextureTimeError> {
+    with_metal_hal_device(adapter, |device| {
+        let actual = apple::device_identity(device.raw_device());
+        if actual == allocation.device_identity {
+            Ok(())
+        } else {
+            Err(TextureTimeError::DeviceIdentityUnconfirmed {
+                backend: BackendKind::Metal,
+            })
+        }
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[allow(dead_code)]
+pub(crate) fn confirm_apple_metal_device_identity(
+    _adapter: &crate::Wgpu29Adapter<'_>,
+    _allocation: &AppleMetalTextureAllocation,
+) -> Result<(), TextureTimeError> {
+    Err(TextureTimeError::DeviceIdentityUnconfirmed {
+        backend: BackendKind::Metal,
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn evaluate_apple_wgpu_wrap_readiness(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    allocation: &AppleMetalTextureAllocation,
+    plan: &crate::Wgpu29BuildPlan,
+) -> WgpuWrapReadinessReport {
+    let device_identity_confirmed =
+        confirm_apple_metal_device_identity(adapter, allocation).is_ok();
+
+    evaluate_apple_wgpu_wrap_readiness_from_preflight(allocation, plan, device_identity_confirmed)
+}
+
+#[allow(dead_code)]
+fn evaluate_apple_wgpu_wrap_readiness_from_preflight(
+    allocation: &AppleMetalTextureAllocation,
+    plan: &crate::Wgpu29BuildPlan,
+    device_identity_confirmed: bool,
+) -> WgpuWrapReadinessReport {
+    let descriptor_matches = validate_apple_wgpu_descriptor_consistency(allocation, plan).is_ok();
+    let synchronization_planned = plan.synchronization
+        == plan_synchronization(InteropPath::MetalIoSurface)
+        && !plan.synchronization.supports_cpu_fallback;
+    let ready = descriptor_matches
+        && device_identity_confirmed
+        && synchronization_planned
+        && allocation.initialization == ResourceInitialization::Initialized
+        && allocation.lifecycle == ResourceLifecycle::WrappedForMetal;
+    let readiness = if ready {
+        WgpuWrapReadiness::Ready
+    } else {
+        WgpuWrapReadiness::NotReady
+    };
+
+    WgpuWrapReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        allocation.lifecycle,
+        allocation.initialization,
+        descriptor_matches,
+        device_identity_confirmed,
+        synchronization_planned,
+    )
+}
+
 pub(crate) fn describe_apple_metal_recipe(
     plan: &crate::Wgpu29BuildPlan,
 ) -> Result<AppleMetalConstructionRecipe, TextureTimeError> {
@@ -640,6 +842,8 @@ pub(crate) fn describe_apple_metal_recipe(
         steps: vec![
             AppleMetalConstructionStep::AllocateIoSurface,
             AppleMetalConstructionStep::CreateMetalTextureFromIoSurface,
+            AppleMetalConstructionStep::ValidateWgpuWrappingPreflight,
+            AppleMetalConstructionStep::InitializeGpuResourceContents,
             AppleMetalConstructionStep::CreateHalMetalTexture,
             AppleMetalConstructionStep::WrapWithWgpuTexture,
             AppleMetalConstructionStep::CreateGlWriteTarget,
@@ -707,13 +911,16 @@ pub(crate) fn create_metal_texture_for_iosurface(
     let texture_descriptor = plan_metal_texture_descriptor(&descriptor)?;
     let metal_descriptor = apple::create_mtl_texture_descriptor(&texture_descriptor)?;
 
-    let texture = with_metal_hal_device(adapter, |device| {
-        apple::create_iosurface_backed_metal_texture(
+    let (texture, device_identity) = with_metal_hal_device(adapter, |device| {
+        let device_identity = apple::device_identity(device.raw_device());
+        let texture = apple::create_iosurface_backed_metal_texture(
             device.raw_device(),
             &metal_descriptor,
             &allocation.surface,
             descriptor.plane,
-        )
+        )?;
+
+        Ok((texture, device_identity))
     })?;
 
     Ok(AppleMetalTextureAllocation {
@@ -721,8 +928,10 @@ pub(crate) fn create_metal_texture_for_iosurface(
         iosurface: allocation,
         descriptor,
         texture_descriptor,
+        device_identity,
         lifecycle: lifecycle_after_metal_texture_wrap(),
         ownership: ResourceOwnership::TextureTimeOwned,
+        initialization: ResourceInitialization::Uninitialized,
     })
 }
 
@@ -841,6 +1050,26 @@ mod tests {
             lifecycle: ResourceLifecycle::Planned,
             synchronization: plan_synchronization(path),
             access_state: AccessState::Idle,
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn metal_texture_allocation_for_test(plan: &Wgpu29BuildPlan) -> AppleMetalTextureAllocation {
+        let descriptor = plan_apple_iosurface_descriptor(plan).unwrap();
+        let texture_descriptor = plan_metal_texture_descriptor(&descriptor).unwrap();
+
+        AppleMetalTextureAllocation {
+            iosurface: AppleIoSurfaceAllocation {
+                descriptor: descriptor.clone(),
+                lifecycle: ResourceLifecycle::AllocatedNative,
+                ownership: ResourceOwnership::TextureTimeOwned,
+            },
+            descriptor,
+            texture_descriptor,
+            device_identity: AppleMetalDeviceIdentity::for_test(1),
+            lifecycle: ResourceLifecycle::WrappedForMetal,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Uninitialized,
         }
     }
 
@@ -1105,6 +1334,8 @@ mod tests {
             vec![
                 AppleMetalConstructionStep::AllocateIoSurface,
                 AppleMetalConstructionStep::CreateMetalTextureFromIoSurface,
+                AppleMetalConstructionStep::ValidateWgpuWrappingPreflight,
+                AppleMetalConstructionStep::InitializeGpuResourceContents,
                 AppleMetalConstructionStep::CreateHalMetalTexture,
                 AppleMetalConstructionStep::WrapWithWgpuTexture,
                 AppleMetalConstructionStep::CreateGlWriteTarget,
@@ -1187,6 +1418,175 @@ mod tests {
         ));
     }
 
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn new_metal_texture_allocation_is_uninitialized() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        let allocation = metal_texture_allocation_for_test(&plan);
+
+        assert_eq!(
+            allocation.initialization,
+            ResourceInitialization::Uninitialized
+        );
+        assert_eq!(allocation.lifecycle, ResourceLifecycle::WrappedForMetal);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn descriptor_consistency_passes_for_matching_metal_plan() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let allocation = metal_texture_allocation_for_test(&plan);
+
+        validate_apple_wgpu_descriptor_consistency(&allocation, &plan).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn descriptor_consistency_fails_for_mismatched_width() {
+        let mut plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let allocation = metal_texture_allocation_for_test(&plan);
+        plan.texture.size.width += 1;
+
+        let error = validate_apple_wgpu_descriptor_consistency(&allocation, &plan).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::DescriptorMismatch {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("width")
+        ));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn descriptor_consistency_fails_for_mismatched_format() {
+        let mut plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let allocation = metal_texture_allocation_for_test(&plan);
+        plan.texture.format = wgpu::TextureFormat::Bgra8Unorm;
+
+        let error = validate_apple_wgpu_descriptor_consistency(&allocation, &plan).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::DescriptorMismatch {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("format")
+        ));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn device_identity_preflight_failure_produces_not_ready_report() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let allocation = metal_texture_allocation_for_test(&plan);
+
+        let report = evaluate_apple_wgpu_wrap_readiness_from_preflight(&allocation, &plan, false);
+
+        assert_eq!(report.readiness, WgpuWrapReadiness::NotReady);
+        assert!(!report.device_identity_confirmed);
+        assert!(report.descriptor_matches);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn readiness_is_not_ready_when_uninitialized() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let allocation = metal_texture_allocation_for_test(&plan);
+
+        let report = evaluate_apple_wgpu_wrap_readiness_from_preflight(&allocation, &plan, true);
+
+        assert_eq!(report.initialization, ResourceInitialization::Uninitialized);
+        assert_eq!(report.readiness, WgpuWrapReadiness::NotReady);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn readiness_can_only_be_ready_without_cpu_fallback() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let mut allocation = metal_texture_allocation_for_test(&plan);
+        allocation.initialization = ResourceInitialization::Initialized;
+
+        let report = evaluate_apple_wgpu_wrap_readiness_from_preflight(&allocation, &plan, true);
+
+        assert_eq!(report.readiness, WgpuWrapReadiness::Ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn readiness_report_always_disables_cpu_fallback() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let allocation = metal_texture_allocation_for_test(&plan);
+
+        for identity in [false, true] {
+            let report =
+                evaluate_apple_wgpu_wrap_readiness_from_preflight(&allocation, &plan, identity);
+
+            assert!(!report.supports_cpu_fallback);
+        }
+    }
+
+    #[test]
+    fn source_does_not_call_hal_texture_wrap_api() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let forbidden = ["create_texture_from", "_hal"].concat();
+
+        for relative in [
+            "src/lib.rs",
+            "src/backend/mod.rs",
+            "src/backend/metal.rs",
+            "src/backend/vulkan.rs",
+            "src/backend/dx12.rs",
+        ] {
+            let source = std::fs::read_to_string(manifest_dir.join(relative)).unwrap();
+
+            assert!(!source.contains(&forbidden), "{relative} calls {forbidden}");
+        }
+    }
+
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     #[test]
     #[ignore = "requires Apple IOSurface runtime"]
@@ -1261,9 +1661,19 @@ mod tests {
                 "raw_iosurface",
                 "raw_mtl_texture",
                 "metal_device",
+                "AppleMetalTextureAllocation",
             ] {
                 assert!(!source.contains(forbidden));
             }
         }
+    }
+
+    #[test]
+    fn facade_builder_still_returns_not_implemented() {
+        let facade_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../texturetime/src/lib.rs");
+        let source = std::fs::read_to_string(facade_root).unwrap();
+
+        assert!(source.contains("TextureTimeError::NotImplemented"));
+        assert!(source.contains("backend interop construction"));
     }
 }
