@@ -2,7 +2,6 @@
 
 #![allow(dead_code)]
 
-#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 use core::fmt;
 
 use texturetime_core::{
@@ -10,7 +9,8 @@ use texturetime_core::{
     CrossApiSyncState, CrossApiSyncWaitConfig, CrossApiSynchronizationDirection, GlBlitFilter,
     GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
     PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
-    TextureTimeFormat,
+    TextureTimeFormat, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness, WgpuReadLeaseReadinessReport,
+    WgpuReadPermit,
 };
 
 use super::metal::AppleWgpuTextureInspection;
@@ -146,6 +146,33 @@ impl AppleGlWriteTargetState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleWgpuReadLeaseState {
+    target_lifecycle: ResourceLifecycle,
+    backing_lifecycle: ResourceLifecycle,
+    ownership: ResourceOwnership,
+    initialization: ResourceInitialization,
+    access_state: AccessState,
+    sync_state: CrossApiSyncState,
+    descriptor_matches: bool,
+    texture_usage_allows_binding: bool,
+}
+
+impl AppleWgpuReadLeaseState {
+    fn ready() -> Self {
+        Self {
+            target_lifecycle: ResourceLifecycle::WrappedForGl,
+            backing_lifecycle: ResourceLifecycle::WrappedForWgpu,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            access_state: AccessState::Idle,
+            sync_state: CrossApiSyncState::Clean,
+            descriptor_matches: true,
+            texture_usage_allows_binding: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AppleGlClientWaitResult {
     AlreadySignaled,
@@ -239,6 +266,99 @@ fn validate_gl_to_wgpu_sync_preconditions(
     }
 
     Ok(())
+}
+
+fn evaluate_apple_wgpu_read_lease_readiness_from_state(
+    state: AppleWgpuReadLeaseState,
+) -> WgpuReadLeaseReadinessReport {
+    let ready = state.target_lifecycle == ResourceLifecycle::WrappedForGl
+        && state.backing_lifecycle == ResourceLifecycle::WrappedForWgpu
+        && state.ownership == ResourceOwnership::TextureTimeOwned
+        && state.initialization == ResourceInitialization::Initialized
+        && state.access_state == AccessState::Idle
+        && state.sync_state == CrossApiSyncState::Clean
+        && state.descriptor_matches
+        && state.texture_usage_allows_binding;
+    let readiness = if ready {
+        WgpuReadLeaseReadiness::Ready
+    } else {
+        WgpuReadLeaseReadiness::NotReady
+    };
+
+    WgpuReadLeaseReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        state.target_lifecycle,
+        state.ownership,
+        state.initialization,
+        state.access_state,
+        state.sync_state,
+        state.descriptor_matches,
+        state.texture_usage_allows_binding,
+    )
+}
+
+fn validate_apple_wgpu_read_lease_preconditions(
+    state: AppleWgpuReadLeaseState,
+) -> Result<(), TextureTimeError> {
+    if state.target_lifecycle != ResourceLifecycle::WrappedForGl
+        || state.backing_lifecycle != ResourceLifecycle::WrappedForWgpu
+        || state.initialization != ResourceInitialization::Initialized
+    {
+        return Err(TextureTimeError::InvalidWgpuReadLeaseState {
+            backend: BackendKind::Metal,
+            lifecycle: state.target_lifecycle,
+            initialization: state.initialization,
+            sync_state: state.sync_state,
+        });
+    }
+
+    if state.ownership != ResourceOwnership::TextureTimeOwned {
+        return Err(TextureTimeError::WgpuReadLeaseUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read lease requires texturetime-owned resources",
+        });
+    }
+
+    if state.sync_state != CrossApiSyncState::Clean {
+        return Err(TextureTimeError::WgpuReadLeaseUnavailable {
+            backend: BackendKind::Metal,
+            reason: "resource has pending GL write synchronization",
+        });
+    }
+
+    if state.access_state != AccessState::Idle {
+        return Err(TextureTimeError::AccessConflict {
+            current: state.access_state,
+            requested: AccessState::WgpuReading,
+        });
+    }
+
+    if !state.descriptor_matches {
+        return Err(TextureTimeError::DescriptorMismatch {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read lease requires matching view descriptor",
+        });
+    }
+
+    if !state.texture_usage_allows_binding {
+        return Err(TextureTimeError::WgpuReadLeaseUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read lease requires TEXTURE_BINDING usage",
+        });
+    }
+
+    Ok(())
+}
+
+fn begin_wgpu_read_lease_access(
+    tracker: &AccessTracker,
+) -> Result<WgpuReadPermit<'_>, TextureTimeError> {
+    tracker.begin_wgpu_read()
+}
+
+const fn successful_wgpu_read_lease_outcome() -> WgpuReadLeaseOutcome {
+    WgpuReadLeaseOutcome::private_clean_wgpu_read()
 }
 
 fn apply_successful_gl_to_wgpu_sync_state(
@@ -340,6 +460,33 @@ pub(crate) struct AppleGlWriteTargetAllocation<'a, 'gl> {
     sync_state: CrossApiSyncState,
 }
 
+pub(crate) struct AppleWgpuReadLease<'lease, T, V = wgpu::TextureView> {
+    target: &'lease T,
+    view: V,
+    permit: WgpuReadPermit<'lease>,
+    outcome: WgpuReadLeaseOutcome,
+}
+
+impl<T, V> fmt::Debug for AppleWgpuReadLease<'_, T, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppleWgpuReadLease")
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'lease, T, V> AppleWgpuReadLease<'lease, T, V> {
+    pub(crate) fn outcome(&self) -> WgpuReadLeaseOutcome {
+        self.outcome
+    }
+}
+
+impl<'lease, T> AppleWgpuReadLease<'lease, T, wgpu::TextureView> {
+    pub(crate) fn view(&self) -> &wgpu::TextureView {
+        &self.view
+    }
+}
+
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 impl fmt::Debug for AppleGlWriteTargetAllocation<'_, '_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -364,6 +511,20 @@ impl AppleGlWriteTargetAllocation<'_, '_> {
             ownership: self.ownership,
             initialization: self.initialization,
             sync_state: self.sync_state,
+        }
+    }
+
+    fn read_lease_state(&self, access_state: AccessState) -> AppleWgpuReadLeaseState {
+        let backing = self.wgpu.read_texture_inspection();
+        AppleWgpuReadLeaseState {
+            target_lifecycle: self.lifecycle,
+            backing_lifecycle: backing.lifecycle,
+            ownership: backing.ownership,
+            initialization: backing.initialization,
+            access_state,
+            sync_state: self.sync_state,
+            descriptor_matches: backing.descriptor_matches,
+            texture_usage_allows_binding: backing.texture_usage_allows_binding,
         }
     }
 
@@ -1086,6 +1247,35 @@ pub(crate) fn synchronize_macos_gl_write_for_wgpu_read(
     Ok(target.record_successful_gl_to_wgpu_sync())
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn evaluate_private_wgpu_read_lease_readiness_for_macos_target(
+    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+) -> WgpuReadLeaseReadinessReport {
+    evaluate_apple_wgpu_read_lease_readiness_from_state(target.read_lease_state(tracker.state()))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn begin_private_wgpu_read_lease_for_macos_target<'lease, 'resource, 'gl>(
+    target: &'lease AppleGlWriteTargetAllocation<'resource, 'gl>,
+    tracker: &'lease AccessTracker,
+) -> Result<
+    AppleWgpuReadLease<'lease, AppleGlWriteTargetAllocation<'resource, 'gl>>,
+    TextureTimeError,
+> {
+    let state = target.read_lease_state(tracker.state());
+    validate_apple_wgpu_read_lease_preconditions(state)?;
+    let permit = begin_wgpu_read_lease_access(tracker)?;
+    let view = super::metal::create_private_sampled_texture_view(target.wgpu)?;
+
+    Ok(AppleWgpuReadLease {
+        target,
+        view,
+        permit,
+        outcome: successful_wgpu_read_lease_outcome(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,6 +1290,18 @@ mod tests {
             ResourceOwnership::TextureTimeOwned,
             ResourceInitialization::Initialized,
         )
+    }
+
+    fn test_wgpu_read_lease<'a>(
+        target: &'a (),
+        tracker: &'a AccessTracker,
+    ) -> AppleWgpuReadLease<'a, (), ()> {
+        AppleWgpuReadLease {
+            target,
+            view: (),
+            permit: begin_wgpu_read_lease_access(tracker).unwrap(),
+            outcome: successful_wgpu_read_lease_outcome(),
+        }
     }
 
     #[test]
@@ -1562,6 +1764,146 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn wgpu_read_lease_readiness_is_not_ready_when_sync_pending() {
+        let mut state = AppleWgpuReadLeaseState::ready();
+        state.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+
+        let report = evaluate_apple_wgpu_read_lease_readiness_from_state(state);
+
+        assert_eq!(report.readiness, WgpuReadLeaseReadiness::NotReady);
+        assert_eq!(report.sync_state, CrossApiSyncState::GlWritePendingWgpuSync);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn wgpu_read_lease_readiness_is_ready_when_all_conditions_hold() {
+        let report =
+            evaluate_apple_wgpu_read_lease_readiness_from_state(AppleWgpuReadLeaseState::ready());
+
+        assert_eq!(report.readiness, WgpuReadLeaseReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.lifecycle, ResourceLifecycle::WrappedForGl);
+        assert_eq!(report.ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(report.initialization, ResourceInitialization::Initialized);
+        assert_eq!(report.access_state, AccessState::Idle);
+        assert_eq!(report.sync_state, CrossApiSyncState::Clean);
+        assert!(report.descriptor_matches);
+        assert!(report.texture_usage_allows_binding);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn wgpu_read_lease_refuses_pending_gl_sync() {
+        let mut state = AppleWgpuReadLeaseState::ready();
+        state.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+
+        let error = validate_apple_wgpu_read_lease_preconditions(state).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::WgpuReadLeaseUnavailable {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("pending GL write")
+        ));
+    }
+
+    #[test]
+    fn wgpu_read_lease_refuses_wrong_lifecycle() {
+        let mut state = AppleWgpuReadLeaseState::ready();
+        state.target_lifecycle = ResourceLifecycle::WrappedForWgpu;
+
+        let error = validate_apple_wgpu_read_lease_preconditions(state).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidWgpuReadLeaseState {
+                backend: BackendKind::Metal,
+                lifecycle: ResourceLifecycle::WrappedForWgpu,
+                initialization: ResourceInitialization::Initialized,
+                sync_state: CrossApiSyncState::Clean,
+            }
+        ));
+    }
+
+    #[test]
+    fn wgpu_read_lease_refuses_uninitialized_resource() {
+        let mut state = AppleWgpuReadLeaseState::ready();
+        state.initialization = ResourceInitialization::Uninitialized;
+
+        let error = validate_apple_wgpu_read_lease_preconditions(state).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidWgpuReadLeaseState {
+                backend: BackendKind::Metal,
+                initialization: ResourceInitialization::Uninitialized,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wgpu_read_lease_refuses_access_tracker_conflict() {
+        let mut state = AppleWgpuReadLeaseState::ready();
+        state.access_state = AccessState::GlWriting;
+
+        let error = validate_apple_wgpu_read_lease_preconditions(state).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::GlWriting,
+                requested: AccessState::WgpuReading
+            }
+        ));
+    }
+
+    #[test]
+    fn wgpu_read_lease_outcome_is_wgpu_reading_clean_without_cpu_fallback() {
+        let outcome = successful_wgpu_read_lease_outcome();
+
+        assert_eq!(outcome.access_state_during_lease, AccessState::WgpuReading);
+        assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn dropping_wgpu_read_lease_returns_access_tracker_to_idle() {
+        let tracker = AccessTracker::new();
+        let target = ();
+
+        {
+            let lease = test_wgpu_read_lease(&target, &tracker);
+            assert_eq!(tracker.state(), AccessState::WgpuReading);
+            assert_eq!(
+                lease.outcome().access_state_during_lease,
+                AccessState::WgpuReading
+            );
+            assert_eq!(lease.outcome().sync_state, CrossApiSyncState::Clean);
+        }
+
+        assert_eq!(tracker.state(), AccessState::Idle);
+    }
+
+    #[test]
+    fn gl_write_cannot_begin_while_wgpu_read_lease_is_active() {
+        let tracker = AccessTracker::new();
+        let target = ();
+        let _lease = test_wgpu_read_lease(&target, &tracker);
+
+        let error = tracker.begin_gl_write().unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::WgpuReading,
+                requested: AccessState::GlWriting
+            }
+        ));
+    }
+
     #[cfg(feature = "apple-gl-gleam")]
     #[test]
     fn gl_client_wait_result_mapping_is_explicit() {
@@ -1707,7 +2049,7 @@ mod tests {
                 "GLsync".to_owned(),
                 "raw_iosurface".to_owned(),
                 "raw_mtl_texture".to_owned(),
-                ["pub fn ", "wgpu_texture"].concat(),
+                ["pub fn ", "wgpu", "_texture"].concat(),
             ];
 
             for forbidden in forbidden {

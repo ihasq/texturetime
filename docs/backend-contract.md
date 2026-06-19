@@ -71,6 +71,13 @@ zero-copy or non-blocking.
 Synchronization completion is separate from public texture access.
 A Clean sync state does not by itself make private handles public.
 
+Backend-private read leases may expose API-specific views internally only while
+runtime access state allows the operation.
+A private read lease is not a public SharedTexture API.
+
+Texture view creation must remain separated from bind group, render pass, and
+compositor integration.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

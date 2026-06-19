@@ -3,6 +3,7 @@
 Apple GL write target plan:
 
 - Phase 16 implements a private macOS GL-to-wgpu blocking synchronization barrier.
+- Phase 17 can create a private wgpu read lease after that barrier returns the state to Clean.
 - It creates a GL texture and framebuffer internally on macOS only.
 - It can blit color from the currently-bound read framebuffer into the private target.
 - It can wait for the pending GL write before future private wgpu reads.
@@ -143,3 +144,15 @@ Timeout or wait failure leaves the target in GlWritePendingWgpuSync. Clean means
 the pending GL producer write has passed the private macOS barrier for future
 backend operations. It is not public SharedTexture readiness and it does not
 make private handles public.
+
+## Private wgpu Read Lease
+
+After Phase 16 synchronization returns the resource to Clean, Phase 17 can
+create a private wgpu read lease.
+
+The GL target remains private. The read lease does not allow a new GL write
+while it is active because AccessTracker is in WgpuReading state.
+
+The lease creates a private TextureView over the whole 2D texture only. It does
+not create bind groups, samplers, render passes, command encoders, queue
+submissions, or any public texture/view accessor.

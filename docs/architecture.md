@@ -410,3 +410,35 @@ Phase 16 is a blocking correctness-first GL-to-wgpu synchronization barrier.
 It does not use glFinish, does not perform CPU readback, and does not expose the
 private wgpu::Texture publicly. Timeout or wait failure leaves the resource in
 GlWritePendingWgpuSync.
+
+## Phase 17 private wgpu read lease flow
+
+```text
+private AppleGlWriteTargetAllocation = Clean
+  |
+  v
+validate private AppleWgpuTextureAllocation = WrappedForWgpu + Initialized
+  |
+  v
+validate texture usage includes TEXTURE_BINDING
+  |
+  v
+AccessTracker::begin_wgpu_read()
+  |
+  v
+private wgpu::Texture::create_view
+  |
+  v
+private AppleWgpuReadLease holding WgpuReadPermit + TextureView
+  |
+  v
+drop lease -> AccessTracker returns to Idle
+  |
+  v
+NotImplemented for bind groups, render passes, sampling integration, and public SharedTexture construction
+```
+
+Phase 17 creates a backend-private whole-texture TextureView only while the
+resource is Clean and CPU-side access state allows WgpuReading. It does not
+create bind groups, samplers, command encoders, render passes, or public
+texture/view accessors.

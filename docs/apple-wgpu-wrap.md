@@ -84,3 +84,26 @@ the per-frame GPU synchronization needed for a usable cross-API shared texture.
 Phase 14 GL write target creation is described in [apple-gl.md](apple-gl.md).
 That phase creates a private macOS GL texture and framebuffer only; it does not
 perform producer writes, expose GL ids, or implement per-frame synchronization.
+
+## Phase 17 Private Read Lease
+
+Phase 17 creates a private wgpu read lease and TextureView for the Apple
+backend.
+
+A read lease may be created only when:
+
+- GL producer writes have been synchronized
+- CrossApiSyncState is Clean
+- AccessTracker grants WgpuReading access
+- the private wgpu texture has TEXTURE_BINDING usage
+
+The lease and TextureView are private backend implementation details.
+No public wgpu::Texture or wgpu::TextureView accessor exists yet.
+
+Creating a TextureView does not sample the texture.
+Bind group creation, render pass integration, and public compositor integration
+are future phases.
+
+Phase 17 creates only a whole 2D sampled view over the private texture. It does
+not add subresource selection, view format reinterpretation, storage texture
+views, bind groups, samplers, command encoders, or queue submission.

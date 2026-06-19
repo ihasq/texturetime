@@ -378,6 +378,40 @@ pub(crate) struct AppleMetalTextureDescriptorPlan {
     pub(crate) array_length: u32,
 }
 
+/// Whole-texture sampled view plan for the private wgpu wrapper.
+///
+/// This is a planning artifact. It does not own a wgpu::TextureView.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) struct Wgpu29TextureViewDescriptorPlan {
+    pub(crate) format: wgpu::TextureFormat,
+    pub(crate) dimension: wgpu::TextureViewDimension,
+    pub(crate) base_mip_level: u32,
+    pub(crate) mip_level_count: Option<u32>,
+    pub(crate) base_array_layer: u32,
+    pub(crate) array_layer_count: Option<u32>,
+}
+
+impl Wgpu29TextureViewDescriptorPlan {
+    #[allow(dead_code)]
+    pub(crate) fn as_wgpu_descriptor<'a>(
+        &self,
+        label: Option<&'a str>,
+    ) -> wgpu::TextureViewDescriptor<'a> {
+        wgpu::TextureViewDescriptor {
+            label,
+            format: Some(self.format),
+            dimension: Some(self.dimension),
+            usage: None,
+            aspect: wgpu::TextureAspect::All,
+            base_mip_level: self.base_mip_level,
+            mip_level_count: self.mip_level_count,
+            base_array_layer: self.base_array_layer,
+            array_layer_count: self.array_layer_count,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct AppleMetalInitializationConfig {
     pub(crate) strategy: InitializationStrategy,
@@ -558,6 +592,38 @@ impl AppleWgpuTextureInspection {
     }
 }
 
+/// Backend-private inspection snapshot for wgpu read lease creation.
+///
+/// This contains no IOSurface, Metal, GL, wgpu texture, or texture view handles.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AppleWgpuReadTextureInspection {
+    pub(crate) lifecycle: ResourceLifecycle,
+    pub(crate) ownership: ResourceOwnership,
+    pub(crate) initialization: ResourceInitialization,
+    pub(crate) descriptor_matches: bool,
+    pub(crate) texture_usage_allows_binding: bool,
+}
+
+impl AppleWgpuReadTextureInspection {
+    #[allow(dead_code)]
+    pub(crate) const fn new(
+        lifecycle: ResourceLifecycle,
+        ownership: ResourceOwnership,
+        initialization: ResourceInitialization,
+        descriptor_matches: bool,
+        texture_usage_allows_binding: bool,
+    ) -> Self {
+        Self {
+            lifecycle,
+            ownership,
+            initialization,
+            descriptor_matches,
+            texture_usage_allows_binding,
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 impl AppleWgpuTextureAllocation {
     pub(crate) fn gl_write_target_inspection(&self) -> AppleWgpuTextureInspection {
@@ -568,6 +634,17 @@ impl AppleWgpuTextureAllocation {
             lifecycle: self.lifecycle,
             ownership: self.ownership,
             initialization: self.initialization,
+        }
+    }
+
+    pub(crate) fn read_texture_inspection(&self) -> AppleWgpuReadTextureInspection {
+        AppleWgpuReadTextureInspection {
+            lifecycle: self.lifecycle,
+            ownership: self.ownership,
+            initialization: self.initialization,
+            descriptor_matches: plan_private_sampled_texture_view_descriptor(&self.descriptor)
+                .is_ok(),
+            texture_usage_allows_binding: texture_usage_allows_binding(&self.descriptor),
         }
     }
 }
@@ -833,6 +910,124 @@ fn validate_metal_texture_descriptor_plan(
     }
 
     Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn texture_usage_allows_binding(
+    descriptor: &crate::Wgpu29TextureDescriptorPlan,
+) -> bool {
+    descriptor
+        .usage
+        .contains(wgpu::TextureUsages::TEXTURE_BINDING)
+}
+
+#[allow(dead_code)]
+pub(crate) fn plan_private_sampled_texture_view_descriptor(
+    descriptor: &crate::Wgpu29TextureDescriptorPlan,
+) -> Result<Wgpu29TextureViewDescriptorPlan, TextureTimeError> {
+    if descriptor.dimension != wgpu::TextureDimension::D2 {
+        return Err(TextureTimeError::WgpuTextureViewCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read view requires a D2 texture",
+        });
+    }
+
+    if descriptor.size.depth_or_array_layers != 1 {
+        return Err(TextureTimeError::WgpuTextureViewCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read view requires one array layer",
+        });
+    }
+
+    if descriptor.mip_level_count != 1 {
+        return Err(TextureTimeError::WgpuTextureViewCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read view requires one mip level",
+        });
+    }
+
+    if descriptor.sample_count != 1 {
+        return Err(TextureTimeError::WgpuTextureViewCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read view requires sample_count = 1",
+        });
+    }
+
+    if !texture_usage_allows_binding(descriptor) {
+        return Err(TextureTimeError::WgpuTextureViewCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read view requires TEXTURE_BINDING usage",
+        });
+    }
+
+    if descriptor.usage != wgpu::TextureUsages::TEXTURE_BINDING {
+        return Err(TextureTimeError::WgpuTextureViewCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "Phase 17 private wgpu read view requires TEXTURE_BINDING-only usage",
+        });
+    }
+
+    Ok(Wgpu29TextureViewDescriptorPlan {
+        format: descriptor.format,
+        dimension: wgpu::TextureViewDimension::D2,
+        base_mip_level: 0,
+        mip_level_count: Some(1),
+        base_array_layer: 0,
+        array_layer_count: Some(1),
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn validate_private_sampled_texture_view_state(
+    lifecycle: ResourceLifecycle,
+    ownership: ResourceOwnership,
+    initialization: ResourceInitialization,
+    descriptor: &crate::Wgpu29TextureDescriptorPlan,
+) -> Result<(), TextureTimeError> {
+    if lifecycle != ResourceLifecycle::WrappedForWgpu {
+        return Err(TextureTimeError::InvalidWgpuReadLeaseState {
+            backend: BackendKind::Metal,
+            lifecycle,
+            initialization,
+            sync_state: texturetime_core::CrossApiSyncState::Clean,
+        });
+    }
+
+    if ownership != ResourceOwnership::TextureTimeOwned {
+        return Err(TextureTimeError::WgpuReadLeaseUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private wgpu read lease requires texturetime-owned resources",
+        });
+    }
+
+    if initialization != ResourceInitialization::Initialized {
+        return Err(TextureTimeError::InvalidWgpuReadLeaseState {
+            backend: BackendKind::Metal,
+            lifecycle,
+            initialization,
+            sync_state: texturetime_core::CrossApiSyncState::Clean,
+        });
+    }
+
+    let _view = plan_private_sampled_texture_view_descriptor(descriptor)?;
+
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) fn create_private_sampled_texture_view(
+    allocation: &AppleWgpuTextureAllocation,
+) -> Result<wgpu::TextureView, TextureTimeError> {
+    validate_private_sampled_texture_view_state(
+        allocation.lifecycle,
+        allocation.ownership,
+        allocation.initialization,
+        &allocation.descriptor,
+    )?;
+    let view_plan = plan_private_sampled_texture_view_descriptor(&allocation.descriptor)?;
+    let descriptor = view_plan.as_wgpu_descriptor(None);
+
+    Ok(allocation.texture.create_view(&descriptor))
 }
 
 fn verify_iosurface_allocation_for_metal(
@@ -1743,6 +1938,128 @@ mod tests {
     }
 
     #[test]
+    fn private_texture_view_descriptor_plan_is_whole_2d_texture() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        let view = plan_private_sampled_texture_view_descriptor(&plan.texture).unwrap();
+
+        assert_eq!(view.format, wgpu::TextureFormat::Rgba8Unorm);
+        assert_eq!(view.dimension, wgpu::TextureViewDimension::D2);
+        assert_eq!(view.base_mip_level, 0);
+        assert_eq!(view.mip_level_count, Some(1));
+        assert_eq!(view.base_array_layer, 0);
+        assert_eq!(view.array_layer_count, Some(1));
+
+        let descriptor = view.as_wgpu_descriptor(None);
+        assert_eq!(descriptor.format, Some(wgpu::TextureFormat::Rgba8Unorm));
+        assert_eq!(descriptor.dimension, Some(wgpu::TextureViewDimension::D2));
+        assert_eq!(descriptor.usage, None);
+        assert_eq!(descriptor.aspect, wgpu::TextureAspect::All);
+    }
+
+    #[test]
+    fn private_texture_view_requires_texture_binding_only_usage() {
+        let mut plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        assert!(texture_usage_allows_binding(&plan.texture));
+
+        plan.texture.usage = wgpu::TextureUsages::COPY_SRC;
+        let missing_binding =
+            plan_private_sampled_texture_view_descriptor(&plan.texture).unwrap_err();
+        assert!(matches!(
+            missing_binding,
+            TextureTimeError::WgpuTextureViewCreationFailed {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("TEXTURE_BINDING")
+        ));
+
+        plan.texture.usage = wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC;
+        let extra_usage = plan_private_sampled_texture_view_descriptor(&plan.texture).unwrap_err();
+        assert!(matches!(
+            extra_usage,
+            TextureTimeError::WgpuTextureViewCreationFailed {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("TEXTURE_BINDING-only")
+        ));
+    }
+
+    #[test]
+    fn private_texture_view_state_requires_wrapped_wgpu_initialized_owned() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        validate_private_sampled_texture_view_state(
+            ResourceLifecycle::WrappedForWgpu,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+            &plan.texture,
+        )
+        .unwrap();
+
+        let wrong_lifecycle = validate_private_sampled_texture_view_state(
+            ResourceLifecycle::WrappedForMetal,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+            &plan.texture,
+        )
+        .unwrap_err();
+        let uninitialized = validate_private_sampled_texture_view_state(
+            ResourceLifecycle::WrappedForWgpu,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Uninitialized,
+            &plan.texture,
+        )
+        .unwrap_err();
+        let wrong_ownership = validate_private_sampled_texture_view_state(
+            ResourceLifecycle::WrappedForWgpu,
+            ResourceOwnership::BorrowedFromGl,
+            ResourceInitialization::Initialized,
+            &plan.texture,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            wrong_lifecycle,
+            TextureTimeError::InvalidWgpuReadLeaseState {
+                backend: BackendKind::Metal,
+                lifecycle: ResourceLifecycle::WrappedForMetal,
+                ..
+            }
+        ));
+        assert!(matches!(
+            uninitialized,
+            TextureTimeError::InvalidWgpuReadLeaseState {
+                backend: BackendKind::Metal,
+                initialization: ResourceInitialization::Uninitialized,
+                ..
+            }
+        ));
+        assert!(matches!(
+            wrong_ownership,
+            TextureTimeError::WgpuReadLeaseUnavailable {
+                backend: BackendKind::Metal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn descriptor_to_iosurface_properties_plan_is_explicit() {
         let plan = build_plan(
             BackendKind::Metal,
@@ -2399,10 +2716,19 @@ mod tests {
     fn source_guardrails_match_phase_12_boundaries() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let create_from_hal = ["create_texture_from", "_hal"].concat();
+        let view_creation_token = ["create", "_view"].concat();
         let forbidden = [
             ["copy_texture", "_to_buffer"].concat(),
+            ["copy_texture", "_to_texture"].concat(),
+            ["copy_buffer", "_to_texture"].concat(),
             ["glRead", "Pixels"].concat(),
             ["map", "_async"].concat(),
+            ["create_bind", "_group"].concat(),
+            ["create_bind", "_group_layout"].concat(),
+            ["create", "_sampler"].concat(),
+            ["create_render", "_pipeline"].concat(),
+            ["create_command", "_encoder"].concat(),
+            ["Queue::", "submit"].concat(),
             ["from_gl", "_texture"].concat(),
             ["import_gl", "_texture"].concat(),
             ["pub struct ", "GlTextureId"].concat(),
@@ -2447,6 +2773,26 @@ mod tests {
         assert!(
             (function_start..function_end).contains(&occurrence),
             "{create_from_hal} must stay inside the private Apple wrapping function"
+        );
+
+        let view_occurrences: Vec<_> = metal_source.match_indices(&view_creation_token).collect();
+        assert_eq!(
+            view_occurrences.len(),
+            1,
+            "{view_creation_token} must appear exactly once in the Apple backend source"
+        );
+
+        let view_function_start = metal_source
+            .find("pub(crate) fn create_private_sampled_texture_view")
+            .expect("Phase 17 private sampled texture view helper must exist");
+        let view_function_end = metal_source[view_function_start..]
+            .find("\n}\n\nfn verify_iosurface_allocation_for_metal")
+            .map(|offset| view_function_start + offset)
+            .expect("Phase 17 private sampled texture view helper end marker must exist");
+        let view_occurrence = view_occurrences[0].0;
+        assert!(
+            (view_function_start..view_function_end).contains(&view_occurrence),
+            "{view_creation_token} must stay inside the private Apple sampled view helper"
         );
     }
 
@@ -2538,8 +2884,12 @@ mod tests {
         let facade_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../texturetime/src/lib.rs");
         let source = std::fs::read_to_string(facade_root).unwrap();
 
-        for forbidden in ["wgpu::Texture", "wgpu_texture", "pub fn texture(&self)"] {
-            assert!(!source.contains(forbidden));
+        for forbidden in [
+            ["wgpu", "::Texture"].concat(),
+            ["wgpu", "_texture"].concat(),
+            ["pub fn ", "texture", "(&self)"].concat(),
+        ] {
+            assert!(!source.contains(&forbidden));
         }
     }
 

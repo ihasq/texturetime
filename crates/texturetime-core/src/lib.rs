@@ -360,6 +360,72 @@ impl GlWriteTargetReadinessReport {
     }
 }
 
+/// Whether a backend-private wgpu read lease can be created.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuReadLeaseReadiness {
+    /// All preflight requirements for private wgpu read leasing have been
+    /// satisfied.
+    Ready,
+    /// One or more read lease requirements are not yet satisfied.
+    NotReady,
+}
+
+/// Backend-neutral report for private wgpu read lease preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuReadLeaseReadinessReport {
+    /// Overall readiness after evaluating all read lease inputs.
+    pub readiness: WgpuReadLeaseReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Current backend resource lifecycle.
+    pub lifecycle: ResourceLifecycle,
+    /// Current resource ownership.
+    pub ownership: ResourceOwnership,
+    /// Current resource contents initialization state.
+    pub initialization: ResourceInitialization,
+    /// Current CPU-side access state.
+    pub access_state: AccessState,
+    /// Current cross-API synchronization state.
+    pub sync_state: CrossApiSyncState,
+    /// Whether the view descriptor matches the private wgpu texture.
+    pub descriptor_matches: bool,
+    /// Whether the private wgpu texture can be used as a binding.
+    pub texture_usage_allows_binding: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuReadLeaseReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: WgpuReadLeaseReadiness,
+        backend: BackendKind,
+        lifecycle: ResourceLifecycle,
+        ownership: ResourceOwnership,
+        initialization: ResourceInitialization,
+        access_state: AccessState,
+        sync_state: CrossApiSyncState,
+        descriptor_matches: bool,
+        texture_usage_allows_binding: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            lifecycle,
+            ownership,
+            initialization,
+            access_state,
+            sync_state,
+            descriptor_matches,
+            texture_usage_allows_binding,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// Cross-API visibility state after backend-private operations.
 ///
 /// This is not GPU synchronization. It records when a future backend
@@ -520,6 +586,28 @@ impl CrossApiSyncOutcome {
             previous_state,
             next_state: CrossApiSyncState::Clean,
             waited_on_gpu_completion: true,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of a backend-private wgpu read lease creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgpuReadLeaseOutcome {
+    /// CPU-side access state while the lease is alive.
+    pub access_state_during_lease: AccessState,
+    /// Cross-API synchronization state during the lease.
+    pub sync_state: CrossApiSyncState,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuReadLeaseOutcome {
+    /// Successful private wgpu read lease outcome.
+    pub const fn private_clean_wgpu_read() -> Self {
+        Self {
+            access_state_during_lease: AccessState::WgpuReading,
+            sync_state: CrossApiSyncState::Clean,
             supports_cpu_fallback: false,
         }
     }
@@ -1046,6 +1134,23 @@ pub enum TextureTimeError {
     },
     /// Cross-API synchronization configuration is invalid.
     InvalidSynchronizationConfig { reason: &'static str },
+    /// Backend-private wgpu read lease cannot be created.
+    WgpuReadLeaseUnavailable {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Backend-private wgpu read lease was requested in an invalid state.
+    InvalidWgpuReadLeaseState {
+        backend: BackendKind,
+        lifecycle: ResourceLifecycle,
+        initialization: ResourceInitialization,
+        sync_state: CrossApiSyncState,
+    },
+    /// Backend-private wgpu texture view creation failed.
+    WgpuTextureViewCreationFailed {
+        backend: BackendKind,
+        reason: &'static str,
+    },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -1254,6 +1359,29 @@ impl fmt::Display for TextureTimeError {
             Self::InvalidSynchronizationConfig { reason } => {
                 write!(f, "invalid synchronization config: {reason}")
             }
+            Self::WgpuReadLeaseUnavailable { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu read lease unavailable for backend {backend:?}: {reason}"
+                )
+            }
+            Self::InvalidWgpuReadLeaseState {
+                backend,
+                lifecycle,
+                initialization,
+                sync_state,
+            } => {
+                write!(
+                    f,
+                    "invalid wgpu read lease state for backend {backend:?}: lifecycle {lifecycle:?}, initialization {initialization:?}, sync state {sync_state:?}"
+                )
+            }
+            Self::WgpuTextureViewCreationFailed { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu texture view creation failed for backend {backend:?}: {reason}"
+                )
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -1372,6 +1500,33 @@ mod tests {
 
         assert_eq!(report.readiness, GlWriteTargetReadiness::NotReady);
         assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn wgpu_read_lease_readiness_report_does_not_enable_cpu_fallback() {
+        let report = WgpuReadLeaseReadinessReport::new(
+            WgpuReadLeaseReadiness::Ready,
+            BackendKind::Metal,
+            ResourceLifecycle::WrappedForGl,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+            AccessState::Idle,
+            CrossApiSyncState::Clean,
+            true,
+            true,
+        );
+
+        assert_eq!(report.readiness, WgpuReadLeaseReadiness::Ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn wgpu_read_lease_outcome_marks_wgpu_reading_without_cpu_fallback() {
+        let outcome = WgpuReadLeaseOutcome::private_clean_wgpu_read();
+
+        assert_eq!(outcome.access_state_during_lease, AccessState::WgpuReading);
+        assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+        assert!(!outcome.supports_cpu_fallback);
     }
 
     #[test]
@@ -1934,6 +2089,30 @@ mod tests {
         assert!(timeout.to_string().contains("1 ns"));
         assert!(invalid_state.to_string().contains("expected"));
         assert!(invalid_config.to_string().contains("nonzero"));
+    }
+
+    #[test]
+    fn wgpu_read_lease_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::WgpuReadLeaseUnavailable {
+            backend: BackendKind::Metal,
+            reason: "resource has pending GL write synchronization",
+        };
+        let invalid_state = TextureTimeError::InvalidWgpuReadLeaseState {
+            backend: BackendKind::Metal,
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::GlWritePendingWgpuSync,
+        };
+        let view_failed = TextureTimeError::WgpuTextureViewCreationFailed {
+            backend: BackendKind::Metal,
+            reason: "texture usage does not allow binding",
+        };
+
+        assert!(unavailable.to_string().contains("wgpu read lease"));
+        assert!(unavailable.to_string().contains("pending GL write"));
+        assert!(invalid_state.to_string().contains("WrappedForGl"));
+        assert!(invalid_state.to_string().contains("GlWritePendingWgpuSync"));
+        assert!(view_failed.to_string().contains("texture view"));
     }
 
     #[test]

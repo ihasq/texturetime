@@ -177,3 +177,16 @@ back to the CPU.
 AccessTracker is still CPU-side API ordering only.
 The GL fence/client-wait path is the backend-private GPU completion barrier for
 the macOS GL-to-wgpu direction.
+
+## wgpu read lease invariant
+
+A private wgpu read lease may only be created when the resource is Clean,
+initialized, owned by texturetime, and the AccessTracker grants WgpuReading
+access.
+
+TextureView creation is not public access.
+The view is a private backend object and must not outlive the resource chain
+that owns the underlying IOSurface, Metal texture, and wgpu texture.
+
+Clean does not mean there is no need for CPU-side access control.
+AccessTracker still prevents overlapping GL writes and wgpu reads.

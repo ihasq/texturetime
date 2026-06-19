@@ -59,6 +59,12 @@ described in [apple-gl.md](apple-gl.md). It waits for the pending GL write with
 a GL fence/client-wait path and returns the backend sync state to Clean. It does
 not expose public wgpu texture access or public SharedTexture construction.
 
+Phase 17 adds the private wgpu read lease and TextureView creation described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md). It creates a backend-private whole
+2D texture view only after GL writes have been synchronized and AccessTracker
+grants WgpuReading access. It does not create bind groups, samplers, render
+passes, or public texture/view accessors.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -71,8 +77,9 @@ Construction step state:
 8. Create macOS GL write target - implemented internally
 9. GL producer blit into target - implemented internally, marks pending wgpu sync
 10. GL-to-wgpu blocking synchronization - implemented internally
-11. Private wgpu read lease / view API - future
-12. Public SharedTexture API - future
+11. Private wgpu read lease / TextureView - implemented internally
+12. Bind group / sampling integration - future
+13. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 
