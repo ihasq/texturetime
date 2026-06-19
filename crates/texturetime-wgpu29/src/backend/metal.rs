@@ -572,6 +572,13 @@ impl AppleWgpuTextureAllocation {
     }
 }
 
+#[cfg(target_os = "macos")]
+impl AppleWgpuTextureAllocation {
+    pub(crate) fn iosurface_for_cgl_binding(&self) -> &objc2_io_surface::IOSurfaceRef {
+        self.metal.iosurface.surface.as_ref()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MetalDriver {
     _planned: PlannedMetalIoSurface,

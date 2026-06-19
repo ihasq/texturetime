@@ -2,6 +2,9 @@
 
 #![allow(dead_code)]
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+use core::fmt;
+
 use texturetime_core::{
     plan_synchronization, AccessState, AccessTracker, BackendKind, GlWriteTargetReadiness,
     GlWriteTargetReadinessReport, InteropPath, PlatformKind, ResourceInitialization,
@@ -68,6 +71,130 @@ pub(crate) const APPLE_GL_WRITE_TARGET_STEPS: [AppleGlWriteTargetStep; 7] = [
     AppleGlWriteTargetStep::ValidateFramebufferCompleteness,
     AppleGlWriteTargetStep::EnableGlWriteAccess,
 ];
+
+#[cfg(feature = "apple-gl-gleam")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AppleCglPixelFormatPlan {
+    pub(crate) internal_format: u32,
+    pub(crate) format: u32,
+    pub(crate) ty: u32,
+}
+
+#[cfg(feature = "apple-gl-gleam")]
+pub(crate) fn plan_cgl_pixel_format(
+    format: TextureTimeFormat,
+) -> Result<AppleCglPixelFormatPlan, TextureTimeError> {
+    Ok(match format {
+        TextureTimeFormat::Rgba8Unorm => AppleCglPixelFormatPlan {
+            internal_format: gleam::gl::RGBA,
+            format: gleam::gl::RGBA,
+            ty: gleam::gl::UNSIGNED_BYTE,
+        },
+        TextureTimeFormat::Bgra8Unorm => AppleCglPixelFormatPlan {
+            internal_format: gleam::gl::RGBA,
+            format: gleam::gl::BGRA,
+            ty: gleam::gl::UNSIGNED_INT_8_8_8_8_REV,
+        },
+    })
+}
+
+#[cfg(feature = "apple-gl-gleam")]
+pub(crate) fn validate_framebuffer_status(status: u32) -> Result<(), TextureTimeError> {
+    if status == gleam::gl::FRAMEBUFFER_COMPLETE {
+        Ok(())
+    } else {
+        Err(TextureTimeError::GlFramebufferIncomplete {
+            backend: BackendKind::Metal,
+            status,
+        })
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AppleGlTextureName(u32);
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl AppleGlTextureName {
+    fn new(name: u32) -> Self {
+        Self(name)
+    }
+
+    fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl fmt::Debug for AppleGlTextureName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AppleGlTextureName(<private>)")
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AppleGlFramebufferName(u32);
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl AppleGlFramebufferName {
+    fn new(name: u32) -> Self {
+        Self(name)
+    }
+
+    fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl fmt::Debug for AppleGlFramebufferName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AppleGlFramebufferName(<private>)")
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) struct AppleGlWriteTargetAllocation<'a, 'gl> {
+    wgpu: &'a super::metal::AppleWgpuTextureAllocation,
+    gl: &'gl texturetime_gleam::GleamGlContext<'gl>,
+    texture: AppleGlTextureName,
+    framebuffer: AppleGlFramebufferName,
+    width: u32,
+    height: u32,
+    format: TextureTimeFormat,
+    lifecycle: ResourceLifecycle,
+    ownership: ResourceOwnership,
+    initialization: ResourceInitialization,
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl fmt::Debug for AppleGlWriteTargetAllocation<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppleGlWriteTargetAllocation")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("format", &self.format)
+            .field("texture_target", &AppleGlTextureTarget::TextureRectangle)
+            .field("lifecycle", &self.lifecycle)
+            .field("ownership", &self.ownership)
+            .field("initialization", &self.initialization)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl Drop for AppleGlWriteTargetAllocation<'_, '_> {
+    fn drop(&mut self) {
+        // The target lifetime is tied to GleamGlContext, whose
+        // CurrentGlContextToken asserts currentness for this lifetime. GL
+        // object deletion remains backend-private and does not expose object
+        // names publicly.
+        let gl = self.gl.gl();
+        gl.delete_framebuffers(&[self.framebuffer.raw()]);
+        gl.delete_textures(&[self.texture.raw()]);
+    }
+}
 
 fn platform_binding_plan(
     platform: PlatformKind,
@@ -241,6 +368,295 @@ pub(crate) fn evaluate_apple_gl_write_target_readiness_with_gleam(
     )
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+mod macos_cgl {
+    use core::ptr::NonNull;
+    use std::ffi::c_void;
+
+    use objc2_io_surface::IOSurfaceRef;
+    use texturetime_core::{BackendKind, TextureTimeError};
+
+    use super::AppleCglPixelFormatPlan;
+
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct CglContextObj(NonNull<c_void>);
+
+    #[link(name = "OpenGL", kind = "framework")]
+    unsafe extern "C" {
+        fn CGLGetCurrentContext() -> *mut c_void;
+        fn CGLTexImageIOSurface2D(
+            ctx: *mut c_void,
+            target: gleam::gl::GLenum,
+            internal_format: gleam::gl::GLenum,
+            width: gleam::gl::GLsizei,
+            height: gleam::gl::GLsizei,
+            format: gleam::gl::GLenum,
+            ty: gleam::gl::GLenum,
+            io_surface: &IOSurfaceRef,
+            plane: gleam::gl::GLuint,
+        ) -> gleam::gl::GLint;
+    }
+
+    pub(super) fn current_context() -> Result<CglContextObj, TextureTimeError> {
+        // SAFETY: CGLGetCurrentContext reads thread-local CGL state and returns
+        // either the current context pointer or null. The raw pointer is kept
+        // inside this private module and is checked before use.
+        let context = unsafe { CGLGetCurrentContext() };
+
+        NonNull::new(context)
+            .map(CglContextObj)
+            .ok_or(TextureTimeError::GlContextUnavailable {
+                reason: "CGLGetCurrentContext returned null",
+            })
+    }
+
+    pub(super) fn bind_iosurface_to_texture(
+        context: CglContextObj,
+        target: gleam::gl::GLenum,
+        pixel_format: AppleCglPixelFormatPlan,
+        width: u32,
+        height: u32,
+        io_surface: &IOSurfaceRef,
+        plane: u32,
+    ) -> Result<(), TextureTimeError> {
+        let width = gleam::gl::GLsizei::try_from(width).map_err(|_| {
+            TextureTimeError::InvalidDescriptor {
+                reason: "CGL texture width does not fit GLsizei",
+            }
+        })?;
+        let height = gleam::gl::GLsizei::try_from(height).map_err(|_| {
+            TextureTimeError::InvalidDescriptor {
+                reason: "CGL texture height does not fit GLsizei",
+            }
+        })?;
+
+        // Apple CGLTypes.h defines kCGLNoError as 0.
+        const CGL_NO_ERROR: gleam::gl::GLint = 0;
+
+        // SAFETY: The CGL context was obtained from CGLGetCurrentContext and
+        // checked for null. The IOSurface reference is retained by the
+        // AppleWgpuTextureAllocation resource chain borrowed by the caller and
+        // outlives this call. The pixel format plan was derived from the
+        // texturetime descriptor, dimensions were range-checked, and plane is
+        // fixed to 0 for the single-plane IOSurface plan.
+        let result = unsafe {
+            CGLTexImageIOSurface2D(
+                context.0.as_ptr(),
+                target,
+                pixel_format.internal_format,
+                width,
+                height,
+                pixel_format.format,
+                pixel_format.ty,
+                io_surface,
+                plane,
+            )
+        };
+
+        if result == CGL_NO_ERROR {
+            Ok(())
+        } else {
+            Err(TextureTimeError::GlResourceCreationFailed {
+                backend: BackendKind::Metal,
+                resource: "CGL IOSurface texture binding",
+                reason: "CGLTexImageIOSurface2D returned an error",
+            })
+        }
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+struct GlBindingStateRestore<'gl> {
+    gl: &'gl dyn gleam::gl::Gl,
+    framebuffer_binding: u32,
+    texture_rectangle_binding: u32,
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl<'gl> GlBindingStateRestore<'gl> {
+    fn capture(gl: &'gl dyn gleam::gl::Gl) -> Result<Self, TextureTimeError> {
+        Ok(Self {
+            gl,
+            framebuffer_binding: read_non_negative_gl_binding(
+                gl,
+                gleam::gl::FRAMEBUFFER_BINDING,
+                "current framebuffer binding must be non-negative",
+            )?,
+            texture_rectangle_binding: read_non_negative_gl_binding(
+                gl,
+                gleam::gl::TEXTURE_BINDING_RECTANGLE,
+                "current texture rectangle binding must be non-negative",
+            )?,
+        })
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl Drop for GlBindingStateRestore<'_> {
+    fn drop(&mut self) {
+        self.gl
+            .bind_framebuffer(gleam::gl::FRAMEBUFFER, self.framebuffer_binding);
+        self.gl
+            .bind_texture(gleam::gl::TEXTURE_RECTANGLE, self.texture_rectangle_binding);
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn read_non_negative_gl_binding(
+    gl: &dyn gleam::gl::Gl,
+    name: gleam::gl::GLenum,
+    reason: &'static str,
+) -> Result<u32, TextureTimeError> {
+    let mut value = [0_i32];
+    // SAFETY: `value` is a valid one-element GLint output slice, and the
+    // queried binding names used by callers each return exactly one integer.
+    unsafe {
+        gl.get_integer_v(name, &mut value);
+    }
+
+    u32::try_from(value[0]).map_err(|_| TextureTimeError::GlResourceCreationFailed {
+        backend: BackendKind::Metal,
+        resource: "GL binding state",
+        reason,
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn generated_name(names: Vec<u32>, resource: &'static str) -> Result<u32, TextureTimeError> {
+    match names.first().copied() {
+        Some(name) if name != 0 => Ok(name),
+        _ => Err(TextureTimeError::GlResourceCreationFailed {
+            backend: BackendKind::Metal,
+            resource,
+            reason: "gleam returned no object name",
+        }),
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn configure_texture_rectangle(gl: &dyn gleam::gl::Gl) {
+    gl.tex_parameter_i(
+        gleam::gl::TEXTURE_RECTANGLE,
+        gleam::gl::TEXTURE_MIN_FILTER,
+        gleam::gl::LINEAR as i32,
+    );
+    gl.tex_parameter_i(
+        gleam::gl::TEXTURE_RECTANGLE,
+        gleam::gl::TEXTURE_MAG_FILTER,
+        gleam::gl::LINEAR as i32,
+    );
+    gl.tex_parameter_i(
+        gleam::gl::TEXTURE_RECTANGLE,
+        gleam::gl::TEXTURE_WRAP_S,
+        gleam::gl::CLAMP_TO_EDGE as i32,
+    );
+    gl.tex_parameter_i(
+        gleam::gl::TEXTURE_RECTANGLE,
+        gleam::gl::TEXTURE_WRAP_T,
+        gleam::gl::CLAMP_TO_EDGE as i32,
+    );
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn delete_texture_name(gl: &dyn gleam::gl::Gl, texture: AppleGlTextureName) {
+    gl.delete_textures(&[texture.raw()]);
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn delete_framebuffer_name(gl: &dyn gleam::gl::Gl, framebuffer: AppleGlFramebufferName) {
+    gl.delete_framebuffers(&[framebuffer.raw()]);
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_macos_cgl_write_target_with_gleam<'a, 'gl>(
+    allocation: &'a super::metal::AppleWgpuTextureAllocation,
+    gl_context: &'gl texturetime_gleam::GleamGlContext<'gl>,
+    tracker: Option<&AccessTracker>,
+) -> Result<AppleGlWriteTargetAllocation<'a, 'gl>, TextureTimeError> {
+    let report = evaluate_apple_gl_write_target_readiness_with_gleam(
+        allocation,
+        gl_context,
+        PlatformKind::MacOS,
+        tracker,
+    );
+    if report.readiness != GlWriteTargetReadiness::Ready {
+        return Err(TextureTimeError::GlWrapPreflightFailed {
+            backend: BackendKind::Metal,
+            reason: "macOS CGL write target creation requires Ready preflight",
+        });
+    }
+
+    let recipe = describe_apple_gl_write_target_recipe(allocation, PlatformKind::MacOS)?;
+    if recipe.binding_path != AppleGlBindingPath::MacOsCglTexImageIoSurface2D
+        || recipe.texture_target != AppleGlTextureTarget::TextureRectangle
+    {
+        return Err(TextureTimeError::GlWrapPreflightFailed {
+            backend: BackendKind::Metal,
+            reason: "macOS CGL write target creation requires the CGL IOSurface rectangle path",
+        });
+    }
+
+    let cgl_context = macos_cgl::current_context()?;
+    let pixel_format = plan_cgl_pixel_format(recipe.format)?;
+    let gl = gl_context.gl();
+    let _restore = GlBindingStateRestore::capture(gl)?;
+
+    let texture = AppleGlTextureName::new(generated_name(gl.gen_textures(1), "texture")?);
+    gl.bind_texture(gleam::gl::TEXTURE_RECTANGLE, texture.raw());
+    configure_texture_rectangle(gl);
+
+    if let Err(error) = macos_cgl::bind_iosurface_to_texture(
+        cgl_context,
+        gleam::gl::TEXTURE_RECTANGLE,
+        pixel_format,
+        recipe.width,
+        recipe.height,
+        allocation.iosurface_for_cgl_binding(),
+        0,
+    ) {
+        delete_texture_name(gl, texture);
+        return Err(error);
+    }
+
+    let framebuffer = match generated_name(gl.gen_framebuffers(1), "framebuffer")
+        .map(AppleGlFramebufferName::new)
+    {
+        Ok(framebuffer) => framebuffer,
+        Err(error) => {
+            delete_texture_name(gl, texture);
+            return Err(error);
+        }
+    };
+    gl.bind_framebuffer(gleam::gl::FRAMEBUFFER, framebuffer.raw());
+    gl.framebuffer_texture_2d(
+        gleam::gl::FRAMEBUFFER,
+        gleam::gl::COLOR_ATTACHMENT0,
+        gleam::gl::TEXTURE_RECTANGLE,
+        texture.raw(),
+        0,
+    );
+
+    let framebuffer_status = gl.check_frame_buffer_status(gleam::gl::FRAMEBUFFER);
+    if let Err(error) = validate_framebuffer_status(framebuffer_status) {
+        delete_framebuffer_name(gl, framebuffer);
+        delete_texture_name(gl, texture);
+        return Err(error);
+    }
+
+    Ok(AppleGlWriteTargetAllocation {
+        wgpu: allocation,
+        gl: gl_context,
+        texture,
+        framebuffer,
+        width: recipe.width,
+        height: recipe.height,
+        format: recipe.format,
+        lifecycle: ResourceLifecycle::WrappedForGl,
+        ownership: ResourceOwnership::TextureTimeOwned,
+        initialization: ResourceInitialization::Initialized,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +750,20 @@ mod tests {
     }
 
     #[test]
+    fn readiness_rejects_non_macos() {
+        let report = evaluate_apple_gl_write_target_readiness_from_parts(
+            inspection(),
+            PlatformKind::Linux,
+            true,
+            None,
+        );
+
+        assert_eq!(report.readiness, GlWriteTargetReadiness::NotReady);
+        assert!(!report.binding_path_planned);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
     fn readiness_is_not_ready_without_context_evidence() {
         let report = evaluate_apple_gl_write_target_readiness_from_parts(
             inspection(),
@@ -413,6 +843,35 @@ mod tests {
         drop(permit);
     }
 
+    #[cfg(feature = "apple-gl-gleam")]
+    #[test]
+    fn cgl_pixel_format_mapping_is_explicit() {
+        let rgba = plan_cgl_pixel_format(TextureTimeFormat::Rgba8Unorm).unwrap();
+        let bgra = plan_cgl_pixel_format(TextureTimeFormat::Bgra8Unorm).unwrap();
+
+        assert_eq!(rgba.internal_format, gleam::gl::RGBA);
+        assert_eq!(rgba.format, gleam::gl::RGBA);
+        assert_eq!(rgba.ty, gleam::gl::UNSIGNED_BYTE);
+        assert_eq!(bgra.internal_format, gleam::gl::RGBA);
+        assert_eq!(bgra.format, gleam::gl::BGRA);
+        assert_eq!(bgra.ty, gleam::gl::UNSIGNED_INT_8_8_8_8_REV);
+    }
+
+    #[cfg(feature = "apple-gl-gleam")]
+    #[test]
+    fn fbo_completeness_failure_maps_to_backend_neutral_error() {
+        let error =
+            validate_framebuffer_status(gleam::gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::GlFramebufferIncomplete {
+                backend: BackendKind::Metal,
+                status
+            } if status == gleam::gl::FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+        ));
+    }
+
     #[test]
     fn recipe_steps_are_planning_only() {
         assert_eq!(
@@ -442,32 +901,35 @@ mod tests {
         let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let manifest = std::fs::read_to_string(manifest_path).unwrap();
 
-        assert!(manifest.contains("apple-gl-gleam = [\"dep:texturetime-gleam\"]"));
+        assert!(manifest.contains("apple-gl-gleam = [\"dep:gleam\", \"dep:texturetime-gleam\"]"));
+        assert!(manifest.contains("gleam = { version = \"0.15\", optional = true }"));
         assert!(manifest.contains("texturetime-gleam"));
         assert!(manifest.contains("optional = true"));
         assert!(manifest.contains("default = []"));
     }
 
     #[test]
-    fn source_guardrail_rejects_actual_gl_object_calls() {
+    fn source_guardrail_rejects_forbidden_gl_operations_outside_private_target_creation() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let sources = [
-            "src/backend/apple_gl.rs",
+        let non_gl_target_sources = [
+            "src/lib.rs",
+            "src/backend/mod.rs",
             "src/backend/metal.rs",
+            "src/backend/vulkan.rs",
+            "src/backend/dx12.rs",
             "../texturetime-gleam/src/lib.rs",
         ];
         let forbidden = [
-            ["CGLTexImage", "IOSurface2D"].concat(),
-            ["glGen", "Textures"].concat(),
-            ["glBind", "Texture"].concat(),
-            ["glTex", "Image2D"].concat(),
-            ["glFramebuffer", "Texture"].concat(),
             ["glBlit", "Framebuffer"].concat(),
             ["glRead", "Pixels"].concat(),
-            ["gl", "Flush"].concat(),
+            [".blit", "_framebuffer"].concat(),
+            [".flush", "("].concat(),
+            ["from_gl", "_texture"].concat(),
+            ["import_gl", "_texture"].concat(),
+            ["pub struct ", "GlTextureId"].concat(),
         ];
 
-        for relative in sources {
+        for relative in non_gl_target_sources {
             let source = std::fs::read_to_string(manifest_dir.join(relative)).unwrap();
             for forbidden in &forbidden {
                 assert!(
@@ -476,6 +938,15 @@ mod tests {
                 );
             }
         }
+
+        let apple_gl = std::fs::read_to_string(manifest_dir.join("src/backend/apple_gl.rs"))
+            .expect("Apple GL backend source must be readable");
+        assert!(apple_gl.contains("CGLTexImageIOSurface2D"));
+        assert!(apple_gl.contains("CGLGetCurrentContext"));
+        assert!(!apple_gl.contains(&["glBlit", "Framebuffer"].concat()));
+        assert!(!apple_gl.contains(&["glRead", "Pixels"].concat()));
+        assert!(!apple_gl.contains(&[".blit", "_framebuffer"].concat()));
+        assert!(!apple_gl.contains(&[".flush", "("].concat()));
     }
 
     #[test]
@@ -492,6 +963,9 @@ mod tests {
                 "GLuint",
                 "GlTextureId",
                 "GlFramebufferId",
+                "AppleGlTextureName",
+                "AppleGlFramebufferName",
+                "AppleGlWriteTargetAllocation",
                 "pub struct GlWriteTarget",
                 "gl_texture_id",
                 "framebuffer_id",

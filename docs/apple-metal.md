@@ -43,6 +43,11 @@ Phase 13 adds the Apple GL write target recipe and gleam current-context
 boundary described in [apple-gl.md](apple-gl.md). It does not create GL
 textures or framebuffers.
 
+Phase 14 creates the private macOS CGL IOSurface GL write target described in
+[apple-gl.md](apple-gl.md). It creates internal GL texture and framebuffer
+object names, but it does not perform GL producer writes or per-frame GPU
+synchronization. iOS remains deferred.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -52,8 +57,9 @@ Construction step state:
 5. Create wgpu-hal Metal texture wrapper - implemented internally
 6. Wrap with wgpu::Texture - implemented internally
 7. Plan GL write target - implemented internally as recipe/preflight
-8. Create GL write target - future
+8. Create macOS GL write target - implemented internally
 9. Establish GPU synchronization - future
+10. GL producer write/blit API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

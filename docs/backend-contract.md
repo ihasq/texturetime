@@ -48,11 +48,18 @@ Backend-private GL wrapping must be modeled separately from wgpu wrapping.
 A resource that is WrappedForWgpu is not Ready until GL wrapping and GPU
 synchronization are also implemented.
 
+Backend-private GL resource creation may create API-specific object names.
+Those names must remain private and must not be accepted from users as
+arbitrary GLuint imports.
+
+GL write target creation is separate from GL producer writes and from GPU
+synchronization.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in
 [apple-wgpu-wrap.md](apple-wgpu-wrap.md).
-Apple GL write target planning is documented in
+Apple GL write target planning and private macOS target creation are documented in
 [apple-gl.md](apple-gl.md).
 
 A construction description is not runtime capability proof. Runtime extension

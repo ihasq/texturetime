@@ -837,6 +837,14 @@ pub enum TextureTimeError {
         platform: PlatformKind,
         reason: &'static str,
     },
+    /// Backend-private GL resource creation failed before public construction.
+    GlResourceCreationFailed {
+        backend: BackendKind,
+        resource: &'static str,
+        reason: &'static str,
+    },
+    /// Backend-private framebuffer completeness validation failed.
+    GlFramebufferIncomplete { backend: BackendKind, status: u32 },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -975,6 +983,22 @@ impl fmt::Display for TextureTimeError {
                 write!(
                     f,
                     "GL interop unavailable for backend {backend:?} on platform {platform:?}: {reason}"
+                )
+            }
+            Self::GlResourceCreationFailed {
+                backend,
+                resource,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "GL resource creation failed for {resource} on backend {backend:?}: {reason}"
+                )
+            }
+            Self::GlFramebufferIncomplete { backend, status } => {
+                write!(
+                    f,
+                    "GL framebuffer incomplete for backend {backend:?}: status 0x{status:04x}"
                 )
             }
             Self::UninitializedResource { backend, resource } => {
@@ -1489,11 +1513,23 @@ mod tests {
             platform: PlatformKind::IOS,
             reason: "iOS OpenGL ES IOSurface binding path is deferred",
         };
+        let creation = TextureTimeError::GlResourceCreationFailed {
+            backend: BackendKind::Metal,
+            resource: "framebuffer",
+            reason: "gleam returned no object name",
+        };
+        let incomplete = TextureTimeError::GlFramebufferIncomplete {
+            backend: BackendKind::Metal,
+            status: 0x8cd6,
+        };
 
         assert!(preflight.to_string().contains("GL wrap preflight"));
         assert!(context.to_string().contains("current context token"));
         assert!(interop.to_string().contains("iOS"));
         assert!(interop.to_string().contains("deferred"));
+        assert!(creation.to_string().contains("GL resource creation failed"));
+        assert!(creation.to_string().contains("framebuffer"));
+        assert!(incomplete.to_string().contains("0x8cd6"));
     }
 
     #[test]

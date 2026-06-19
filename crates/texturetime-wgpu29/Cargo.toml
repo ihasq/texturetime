@@ -8,9 +8,10 @@ description = "wgpu 29 adapter boundary for texturetime"
 
 [features]
 default = []
-apple-gl-gleam = ["dep:texturetime-gleam"]
+apple-gl-gleam = ["dep:gleam", "dep:texturetime-gleam"]
 
 [dependencies]
+gleam = { version = "0.15", optional = true }
 texturetime-core = { version = "0.1.0", path = "../texturetime-core" }
 texturetime-gleam = { version = "0.1.0", path = "../texturetime-gleam", optional = true }
 wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "metal", "dx12"] }

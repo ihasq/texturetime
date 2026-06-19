@@ -142,3 +142,15 @@ synchronization.
 
 No arbitrary GLuint may be accepted as proof of IOSurface backing, ownership, or
 synchronization.
+
+macOS GL target invariant:
+The GL texture must be bound from the same IOSurface-backed storage retained by
+the Apple backend resource chain.
+The GL framebuffer must attach that texture only after CGLTexImageIOSurface2D
+succeeds.
+The GL target is not public and does not prove cross-API synchronization.
+
+GL object lifetime invariant:
+GL object deletion requires a current compatible GL context.
+texturetime ties the private macOS GL write target lifetime to a GleamGlContext
+whose CurrentGlContextToken represents that current-context contract.
