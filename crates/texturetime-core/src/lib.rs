@@ -24,6 +24,41 @@ pub enum BackendKind {
     Unknown,
 }
 
+/// Operating system family used for interop planning.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PlatformKind {
+    /// Microsoft Windows.
+    Windows,
+    /// Apple macOS.
+    MacOS,
+    /// Apple iOS.
+    IOS,
+    /// Linux.
+    Linux,
+    /// Android.
+    Android,
+    /// Unknown or unsupported platform.
+    Unknown,
+}
+
+/// Returns the platform represented by the current compilation target.
+pub const fn current_platform_kind() -> PlatformKind {
+    if cfg!(target_os = "windows") {
+        PlatformKind::Windows
+    } else if cfg!(target_os = "macos") {
+        PlatformKind::MacOS
+    } else if cfg!(target_os = "ios") {
+        PlatformKind::IOS
+    } else if cfg!(target_os = "linux") {
+        PlatformKind::Linux
+    } else if cfg!(target_os = "android") {
+        PlatformKind::Android
+    } else {
+        PlatformKind::Unknown
+    }
+}
+
 /// Planned backend-specific interop paths.
 ///
 /// Phase 1 uses this only for capability reporting shape. It does not perform
@@ -37,6 +72,43 @@ pub enum InteropPath {
     MetalIoSurface,
     /// Direct3D shared handle path for DX12/D3D11 interop.
     Dx12D3D11SharedHandle,
+}
+
+/// Planned backend/platform interop path.
+///
+/// This is only a plan. It does not mean resource sharing has been implemented
+/// or that runtime platform extensions have been probed.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteropPlan {
+    /// wgpu backend family.
+    pub backend: BackendKind,
+    /// Platform family.
+    pub platform: PlatformKind,
+    /// Planned resource-sharing path.
+    pub path: InteropPath,
+    /// Whether this path is expected to need a producer-side GPU blit.
+    pub requires_gpu_blit: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl InteropPlan {
+    /// Creates an interop plan while preserving the no-CPU-fallback contract.
+    pub const fn new(
+        backend: BackendKind,
+        platform: PlatformKind,
+        path: InteropPath,
+        requires_gpu_blit: bool,
+    ) -> Self {
+        Self {
+            backend,
+            platform,
+            path,
+            requires_gpu_blit,
+            supports_cpu_fallback: false,
+        }
+    }
 }
 
 /// Returns whether a backend is in texturetime's native backend support plan.
@@ -60,6 +132,46 @@ pub const fn planned_interop_path(kind: BackendKind) -> Option<InteropPath> {
         BackendKind::Metal => Some(InteropPath::MetalIoSurface),
         BackendKind::Dx12 => Some(InteropPath::Dx12D3D11SharedHandle),
         BackendKind::Unknown => None,
+    }
+}
+
+/// Selects the planned interop path for a backend/platform pair.
+///
+/// This performs no runtime extension probing and does not allocate or import
+/// any native resource.
+pub fn plan_interop(
+    backend: BackendKind,
+    platform: PlatformKind,
+) -> Result<InteropPlan, TextureTimeError> {
+    match (backend, platform) {
+        (BackendKind::Dx12, PlatformKind::Windows) => Ok(InteropPlan::new(
+            backend,
+            platform,
+            InteropPath::Dx12D3D11SharedHandle,
+            false,
+        )),
+        (BackendKind::Metal, PlatformKind::MacOS | PlatformKind::IOS) => Ok(InteropPlan::new(
+            backend,
+            platform,
+            InteropPath::MetalIoSurface,
+            false,
+        )),
+        (BackendKind::Vulkan, PlatformKind::Linux | PlatformKind::Android) => Ok(InteropPlan::new(
+            backend,
+            platform,
+            InteropPath::VulkanExternalMemoryFd,
+            false,
+        )),
+        (BackendKind::Unknown, _) => Err(TextureTimeError::InteropPlanUnavailable {
+            backend,
+            platform,
+            reason: "unknown or unsupported backend",
+        }),
+        _ => Err(TextureTimeError::InteropPlanUnavailable {
+            backend,
+            platform,
+            reason: "no planned interop path for backend/platform pair",
+        }),
     }
 }
 
@@ -211,6 +323,21 @@ pub enum TextureTimeError {
     InvalidDescriptor { reason: &'static str },
     /// The API shape exists, but the feature is not implemented yet.
     NotImplemented { feature: &'static str },
+    /// The backend detected at runtime does not match the expected backend.
+    BackendMismatch {
+        expected: BackendKind,
+        actual: BackendKind,
+    },
+    /// The versioned adapter could not access the matching wgpu-hal device.
+    HalAccessUnavailable { backend: BackendKind },
+    /// No planned interop path exists for a backend/platform pair.
+    InteropPlanUnavailable {
+        backend: BackendKind,
+        platform: PlatformKind,
+        reason: &'static str,
+    },
+    /// A documented unsafe interop invariant was violated.
+    UnsafeInvariantViolation { invariant: &'static str },
 }
 
 impl fmt::Display for TextureTimeError {
@@ -236,6 +363,28 @@ impl fmt::Display for TextureTimeError {
             }
             Self::NotImplemented { feature } => {
                 write!(f, "feature is not implemented: {feature}")
+            }
+            Self::BackendMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "backend mismatch: expected {expected:?}, actual {actual:?}"
+                )
+            }
+            Self::HalAccessUnavailable { backend } => {
+                write!(f, "HAL access is unavailable for backend: {backend:?}")
+            }
+            Self::InteropPlanUnavailable {
+                backend,
+                platform,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "interop plan unavailable for backend {backend:?} on platform {platform:?}: {reason}"
+                )
+            }
+            Self::UnsafeInvariantViolation { invariant } => {
+                write!(f, "unsafe invariant violation: {invariant}")
             }
         }
     }
@@ -318,5 +467,123 @@ mod tests {
         assert!(readme.contains("The core crate does not depend on wgpu or wgpu-hal."));
         assert!(architecture
             .contains("The core crate remains independent from wgpu, wgpu-hal, and GL crates."));
+    }
+
+    #[test]
+    fn windows_dx12_plan_uses_shared_handle() {
+        let plan = plan_interop(BackendKind::Dx12, PlatformKind::Windows).unwrap();
+
+        assert_eq!(plan.path, InteropPath::Dx12D3D11SharedHandle);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn macos_metal_plan_uses_iosurface() {
+        let plan = plan_interop(BackendKind::Metal, PlatformKind::MacOS).unwrap();
+
+        assert_eq!(plan.path, InteropPath::MetalIoSurface);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn ios_metal_plan_uses_iosurface() {
+        let plan = plan_interop(BackendKind::Metal, PlatformKind::IOS).unwrap();
+
+        assert_eq!(plan.path, InteropPath::MetalIoSurface);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn linux_vulkan_plan_uses_external_memory_fd() {
+        let plan = plan_interop(BackendKind::Vulkan, PlatformKind::Linux).unwrap();
+
+        assert_eq!(plan.path, InteropPath::VulkanExternalMemoryFd);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn android_vulkan_plan_uses_external_memory_fd() {
+        let plan = plan_interop(BackendKind::Vulkan, PlatformKind::Android).unwrap();
+
+        assert_eq!(plan.path, InteropPath::VulkanExternalMemoryFd);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn unsupported_backend_has_no_plan() {
+        let error = plan_interop(BackendKind::Unknown, PlatformKind::Linux).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InteropPlanUnavailable {
+                backend: BackendKind::Unknown,
+                platform: PlatformKind::Linux,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unsupported_backend_platform_pair_has_no_plan() {
+        let error = plan_interop(BackendKind::Metal, PlatformKind::Linux).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InteropPlanUnavailable {
+                backend: BackendKind::Metal,
+                platform: PlatformKind::Linux,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn all_successful_plans_disable_cpu_fallback() {
+        let planned_pairs = [
+            (BackendKind::Dx12, PlatformKind::Windows),
+            (BackendKind::Metal, PlatformKind::MacOS),
+            (BackendKind::Metal, PlatformKind::IOS),
+            (BackendKind::Vulkan, PlatformKind::Linux),
+            (BackendKind::Vulkan, PlatformKind::Android),
+        ];
+
+        for (backend, platform) in planned_pairs {
+            let plan = plan_interop(backend, platform).unwrap();
+
+            assert!(!plan.supports_cpu_fallback);
+        }
+    }
+
+    #[test]
+    fn current_platform_kind_returns_a_known_variant() {
+        assert!(matches!(
+            current_platform_kind(),
+            PlatformKind::Windows
+                | PlatformKind::MacOS
+                | PlatformKind::IOS
+                | PlatformKind::Linux
+                | PlatformKind::Android
+                | PlatformKind::Unknown
+        ));
+    }
+
+    #[test]
+    fn phase_3_error_display_is_specific() {
+        let mismatch = TextureTimeError::BackendMismatch {
+            expected: BackendKind::Vulkan,
+            actual: BackendKind::Metal,
+        };
+        let unavailable = TextureTimeError::HalAccessUnavailable {
+            backend: BackendKind::Dx12,
+        };
+        let invariant = TextureTimeError::UnsafeInvariantViolation {
+            invariant: "device identity",
+        };
+
+        assert!(mismatch.to_string().contains("backend mismatch"));
+        assert!(unavailable
+            .to_string()
+            .contains("HAL access is unavailable"));
+        assert!(invariant.to_string().contains("device identity"));
     }
 }

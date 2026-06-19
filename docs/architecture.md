@@ -47,8 +47,36 @@ backend-specific integration inside adapter crates.
 
 ```text
 Vulkan: planned via external memory fd
+Android Vulkan: planned via external memory fd
 Metal: planned via IOSurface
 Dx12: planned via D3D11/D3D12 shared handle
 OpenGL wgpu backend: not supported
 WebGPU/WebGL: not supported
 ```
+
+## Phase 3 planning flow
+
+```text
+wgpu::Device
+  |
+  v
+Wgpu29Adapter
+  |
+  v
+BackendKind detection
+  |
+  v
+PlatformKind detection
+  |
+  v
+InteropPlan selection
+  |
+  v
+HAL access probe
+  |
+  v
+NotImplemented for actual resource construction
+```
+
+A successful HAL access probe does not mean texture sharing is implemented.
+It only means the versioned adapter can reach the matching internal wgpu-hal device.

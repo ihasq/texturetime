@@ -50,6 +50,12 @@ wgpu major version, such as `wgpu29`. Future adapters such as `wgpu30` should be
 added as separate crates instead of widening an existing adapter crate across
 multiple wgpu type universes.
 
+## Safety
+
+Unsafe native interop invariants are documented in [docs/safety.md](docs/safety.md).
+Phase 3 defines the boundaries and probes needed before backend-specific
+resource sharing can be implemented.
+
 ## Phase 1
 
 Phase 1 defines the API contract and pure Rust types only. It intentionally does

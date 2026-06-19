@@ -1,17 +1,42 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 //! gleam adapter boundary for texturetime.
 //!
-//! Phase 2 fixes the type boundary for Servo's OpenGL wrapper without touching
+//! Phase 3 fixes the type boundary for Servo's OpenGL wrapper without touching
 //! GL texture objects, framebuffers, memory objects, or function loading.
+
+use std::{marker::PhantomData, rc::Rc};
 
 /// Token representing that the associated GL context is current.
 ///
-/// There is intentionally no public constructor in Phase 2. A later phase can
-/// introduce an explicit backend-specific boundary once native interop is
-/// designed.
+/// The token is intentionally not `Send` or `Sync`.
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<texturetime_gleam::CurrentGlContextToken>();
+/// ```
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<texturetime_gleam::CurrentGlContextToken>();
+/// ```
 #[derive(Debug)]
 pub struct CurrentGlContextToken {
-    _private: (),
+    _not_send_or_sync: PhantomData<Rc<()>>,
+}
+
+impl CurrentGlContextToken {
+    /// Creates a token asserting that the intended GL context is current.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that the intended GL context is current on the
+    /// current thread for the duration in which this token is used.
+    pub unsafe fn assume_current() -> Self {
+        Self {
+            _not_send_or_sync: PhantomData,
+        }
+    }
 }
 
 /// Adapter boundary for a gleam GL wrapper and a current-context token.
@@ -44,10 +69,36 @@ impl<'a> GleamAdapter<'a> {
     }
 }
 
+/// Current gleam GL context wrapper.
+///
+/// This skeleton keeps future GL calls tied to a current-context token, but
+/// Phase 3 does not perform any GL object operation.
+pub struct GleamGlContext<'a> {
+    gl: &'a dyn gleam::gl::Gl,
+    _current: CurrentGlContextToken,
+}
+
+impl<'a> GleamGlContext<'a> {
+    /// Creates a wrapper around a gleam GL object and current-context token.
+    pub fn new(gl: &'a dyn gleam::gl::Gl, current: CurrentGlContextToken) -> Self {
+        Self {
+            gl,
+            _current: current,
+        }
+    }
+
+    /// Returns the borrowed gleam GL wrapper.
+    pub fn gl(&self) -> &'a dyn gleam::gl::Gl {
+        self.gl
+    }
+}
+
 #[cfg(test)]
 impl CurrentGlContextToken {
     fn for_tests() -> Self {
-        Self { _private: () }
+        Self {
+            _not_send_or_sync: PhantomData,
+        }
     }
 }
 

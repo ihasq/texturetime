@@ -1,13 +1,23 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 //! wgpu 29 adapter boundary for texturetime.
 //!
 //! This crate owns references to the wgpu 29 / wgpu-hal 29 type universe. Phase
-//! 2 does not call `Device::as_hal`, does not call `create_texture_from_hal`,
-//! and does not create native textures.
+//! 3 may probe `Device::as_hal`, but it does not create native textures or wrap
+//! HAL resources.
 
 use texturetime_core::{
-    capabilities_for_backend, BackendKind, TextureTimeCapabilities, WgpuAdapter,
+    capabilities_for_backend, BackendKind, TextureTimeCapabilities, TextureTimeError, WgpuAdapter,
 };
+
+/// Result of probing access to the internal wgpu-hal device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HalAccessReport {
+    /// Backend that was probed.
+    pub backend: BackendKind,
+    /// Whether a matching HAL device guard was reachable.
+    pub available: bool,
+}
 
 /// Adapter wrapper for a wgpu 29 device.
 #[derive(Debug, Clone, Copy)]
@@ -38,6 +48,75 @@ impl<'a> Wgpu29Adapter<'a> {
     /// Returns the borrowed wgpu 29 device.
     pub fn device(&self) -> &'a wgpu::Device {
         self.device
+    }
+
+    /// Probes whether this adapter can reach the matching internal HAL device.
+    ///
+    /// This does not store the HAL guard and does not imply that texture sharing
+    /// is implemented.
+    pub fn probe_hal_access(&self) -> Result<HalAccessReport, TextureTimeError> {
+        let available = match self.backend_kind {
+            BackendKind::Vulkan => self.probe_vulkan_hal_device(),
+            BackendKind::Metal => self.probe_metal_hal_device(),
+            BackendKind::Dx12 => self.probe_dx12_hal_device(),
+            BackendKind::Unknown => {
+                return Err(TextureTimeError::HalAccessUnavailable {
+                    backend: self.backend_kind,
+                });
+            }
+            _ => {
+                return Err(TextureTimeError::HalAccessUnavailable {
+                    backend: self.backend_kind,
+                });
+            }
+        };
+
+        Ok(HalAccessReport {
+            backend: self.backend_kind,
+            available,
+        })
+    }
+
+    fn probe_vulkan_hal_device(&self) -> bool {
+        // SAFETY: This Phase 3 probe only asks wgpu for a temporary guard to
+        // the Vulkan HAL device for this exact `wgpu::Device`. The guard is not
+        // stored, no HAL methods are called, and no resource is destroyed or
+        // wrapped. Dropping the guard immediately preserves wgpu's ownership.
+        unsafe { self.device.as_hal::<wgpu::hal::api::Vulkan>() }.is_some()
+    }
+
+    fn probe_metal_hal_device(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            // SAFETY: This Phase 3 probe only asks wgpu for a temporary guard
+            // to the Metal HAL device for this exact `wgpu::Device`. The guard
+            // is not stored, no HAL methods are called, and no resource is
+            // destroyed or wrapped. Dropping the guard immediately preserves
+            // wgpu's ownership.
+            unsafe { self.device.as_hal::<wgpu::hal::api::Metal>() }.is_some()
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            false
+        }
+    }
+
+    fn probe_dx12_hal_device(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            // SAFETY: This Phase 3 probe only asks wgpu for a temporary guard
+            // to the DX12 HAL device for this exact `wgpu::Device`. The guard
+            // is not stored, no HAL methods are called, and no resource is
+            // destroyed or wrapped. Dropping the guard immediately preserves
+            // wgpu's ownership.
+            unsafe { self.device.as_hal::<wgpu::hal::api::Dx12>() }.is_some()
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
     }
 }
 
@@ -126,5 +205,38 @@ mod tests {
 
         assert_eq!(detect_backend_kind(&info), BackendKind::Unknown);
         assert!(!adapter_backend_is_planned(&info));
+    }
+
+    #[test]
+    fn browser_webgpu_and_noop_map_to_unknown() {
+        assert_eq!(
+            detect_backend_kind(&adapter_info(wgpu::Backend::BrowserWebGpu)),
+            BackendKind::Unknown
+        );
+        assert_eq!(
+            detect_backend_kind(&adapter_info(wgpu::Backend::Noop)),
+            BackendKind::Unknown
+        );
+    }
+
+    #[test]
+    fn non_native_wgpu_backends_have_no_interop_plan() {
+        for backend in [
+            wgpu::Backend::Gl,
+            wgpu::Backend::BrowserWebGpu,
+            wgpu::Backend::Noop,
+        ] {
+            let kind = detect_backend_kind(&adapter_info(backend));
+            let error = texturetime_core::plan_interop(kind, texturetime_core::PlatformKind::Linux)
+                .unwrap_err();
+
+            assert!(matches!(
+                error,
+                TextureTimeError::InteropPlanUnavailable {
+                    backend: BackendKind::Unknown,
+                    ..
+                }
+            ));
+        }
     }
 }
