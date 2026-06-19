@@ -352,3 +352,32 @@ the texture to the retained IOSurface through CGLTexImageIOSurface2D. It does
 not expose GL object ids publicly, does not perform producer writes or blits,
 and does not implement per-frame GL/wgpu synchronization. iOS OpenGL ES
 IOSurface binding is still deferred.
+
+## Phase 15 macOS GL producer blit flow
+
+```text
+private AppleGlWriteTargetAllocation = WrappedForGl
+  |
+  v
+AccessTracker::begin_gl_write()
+  |
+  v
+current GL_READ_FRAMEBUFFER as source
+  |
+  v
+private target FBO as GL_DRAW_FRAMEBUFFER
+  |
+  v
+color-only full-surface glBlitFramebuffer
+  |
+  v
+CrossApiSyncState = GlWritePendingWgpuSync
+  |
+  v
+NotImplemented for per-frame GPU synchronization and public SharedTexture construction
+```
+
+Phase 15 does not accept a source framebuffer id. The GL producer must bind the
+desired source to GL_READ_FRAMEBUFFER before the private blit operation. A
+successful blit does not make wgpu reads safe; it only records that a future
+backend synchronization step is required.

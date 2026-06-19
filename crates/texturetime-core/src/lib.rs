@@ -360,6 +360,92 @@ impl GlWriteTargetReadinessReport {
     }
 }
 
+/// Cross-API visibility state after backend-private operations.
+///
+/// This is not GPU synchronization. It records when a future backend
+/// synchronization operation is required before another API observes the
+/// resource.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrossApiSyncState {
+    /// No pending cross-API write is known.
+    Clean,
+    /// GL has written the resource; wgpu must wait through a future backend
+    /// synchronization path before reading it.
+    GlWritePendingWgpuSync,
+    /// Reserved for future flows where GL must wait after wgpu-side access.
+    WgpuReadPendingGlSync,
+    /// State could not be proven.
+    Unknown,
+}
+
+/// Rectangle used for backend-private GL blit operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlRect {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+impl GlRect {
+    /// Creates a GL rectangle from inclusive/exclusive endpoint coordinates.
+    pub const fn new(x0: i32, y0: i32, x1: i32, y1: i32) -> Self {
+        Self { x0, y0, x1, y1 }
+    }
+
+    /// Validates that the rectangle covers a non-empty area.
+    pub fn validate_non_empty(&self) -> Result<(), TextureTimeError> {
+        self.validate_non_empty_for_backend(BackendKind::Unknown)
+    }
+
+    /// Validates that the rectangle covers a non-empty area for a backend.
+    pub fn validate_non_empty_for_backend(
+        &self,
+        backend: BackendKind,
+    ) -> Result<(), TextureTimeError> {
+        if self.x0 == self.x1 || self.y0 == self.y1 {
+            return Err(TextureTimeError::InvalidGlWrite {
+                backend,
+                reason: "GL blit source rectangle must be non-empty",
+            });
+        }
+
+        Ok(())
+    }
+}
+
+/// GL blit filtering mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlBlitFilter {
+    /// Nearest-neighbor filtering.
+    Nearest,
+    /// Linear filtering.
+    Linear,
+}
+
+/// Result of a backend-private GL producer write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GlWriteOutcome {
+    /// Whether the operation wrote the full destination surface.
+    pub wrote_full_surface: bool,
+    /// Cross-API synchronization state after the operation.
+    pub sync_state: CrossApiSyncState,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl GlWriteOutcome {
+    /// Successful Phase 15 full-surface GL write outcome.
+    pub const fn full_surface_pending_wgpu_sync() -> Self {
+        Self {
+            wrote_full_surface: true,
+            sync_state: CrossApiSyncState::GlWritePendingWgpuSync,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// CPU-side access state for GL writes and wgpu reads.
 ///
 /// This models API access ordering only. It is not GPU synchronization.
@@ -845,6 +931,22 @@ pub enum TextureTimeError {
     },
     /// Backend-private framebuffer completeness validation failed.
     GlFramebufferIncomplete { backend: BackendKind, status: u32 },
+    /// Backend-private GL producer write failed.
+    GlWriteFailed {
+        backend: BackendKind,
+        operation: &'static str,
+        reason: &'static str,
+    },
+    /// A requested backend-private GL write is invalid.
+    InvalidGlWrite {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Cross-API synchronization is required before the requested access.
+    SynchronizationRequired {
+        backend: BackendKind,
+        reason: &'static str,
+    },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -1001,6 +1103,25 @@ impl fmt::Display for TextureTimeError {
                     "GL framebuffer incomplete for backend {backend:?}: status 0x{status:04x}"
                 )
             }
+            Self::GlWriteFailed {
+                backend,
+                operation,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "GL write failed for {operation} on backend {backend:?}: {reason}"
+                )
+            }
+            Self::InvalidGlWrite { backend, reason } => {
+                write!(f, "invalid GL write for backend {backend:?}: {reason}")
+            }
+            Self::SynchronizationRequired { backend, reason } => {
+                write!(
+                    f,
+                    "synchronization required for backend {backend:?}: {reason}"
+                )
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -1119,6 +1240,50 @@ mod tests {
 
         assert_eq!(report.readiness, GlWriteTargetReadiness::NotReady);
         assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn cross_api_sync_state_clean_has_initial_semantics() {
+        assert_eq!(CrossApiSyncState::Clean, CrossApiSyncState::Clean);
+        assert_ne!(
+            CrossApiSyncState::Clean,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+    }
+
+    #[test]
+    fn gl_write_outcome_marks_pending_wgpu_sync_without_cpu_fallback() {
+        let outcome = GlWriteOutcome::full_surface_pending_wgpu_sync();
+
+        assert!(outcome.wrote_full_surface);
+        assert_eq!(
+            outcome.sync_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn gl_rect_rejects_empty_rectangles() {
+        let empty_width = GlRect::new(0, 0, 0, 10);
+        let empty_height = GlRect::new(0, 5, 10, 5);
+        let valid = GlRect::new(10, 20, 0, 0);
+
+        assert!(matches!(
+            empty_width.validate_non_empty(),
+            Err(TextureTimeError::InvalidGlWrite {
+                backend: BackendKind::Unknown,
+                ..
+            })
+        ));
+        assert!(matches!(
+            empty_height.validate_non_empty_for_backend(BackendKind::Metal),
+            Err(TextureTimeError::InvalidGlWrite {
+                backend: BackendKind::Metal,
+                ..
+            })
+        ));
+        valid.validate_non_empty().unwrap();
     }
 
     #[test]
@@ -1530,6 +1695,29 @@ mod tests {
         assert!(creation.to_string().contains("GL resource creation failed"));
         assert!(creation.to_string().contains("framebuffer"));
         assert!(incomplete.to_string().contains("0x8cd6"));
+    }
+
+    #[test]
+    fn gl_write_errors_display_backend_neutral_context() {
+        let failed = TextureTimeError::GlWriteFailed {
+            backend: BackendKind::Metal,
+            operation: "GL framebuffer blit",
+            reason: "OpenGL error after blit",
+        };
+        let invalid = TextureTimeError::InvalidGlWrite {
+            backend: BackendKind::Metal,
+            reason: "source rectangle is empty",
+        };
+        let sync = TextureTimeError::SynchronizationRequired {
+            backend: BackendKind::Metal,
+            reason: "GL write is pending wgpu synchronization",
+        };
+
+        assert!(failed.to_string().contains("GL write failed"));
+        assert!(failed.to_string().contains("GL framebuffer blit"));
+        assert!(invalid.to_string().contains("invalid GL write"));
+        assert!(invalid.to_string().contains("source rectangle"));
+        assert!(sync.to_string().contains("synchronization required"));
     }
 
     #[test]

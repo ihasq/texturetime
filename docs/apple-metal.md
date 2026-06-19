@@ -48,6 +48,12 @@ Phase 14 creates the private macOS CGL IOSurface GL write target described in
 object names, but it does not perform GL producer writes or per-frame GPU
 synchronization. iOS remains deferred.
 
+Phase 15 adds the private macOS GL producer blit described in
+[apple-gl.md](apple-gl.md). The blit writes from the current GL_READ_FRAMEBUFFER
+into the private IOSurface-backed target and marks the resource as pending wgpu
+synchronization. It still does not make wgpu reads safe and does not implement
+per-frame GPU synchronization.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -58,8 +64,9 @@ Construction step state:
 6. Wrap with wgpu::Texture - implemented internally
 7. Plan GL write target - implemented internally as recipe/preflight
 8. Create macOS GL write target - implemented internally
-9. Establish GPU synchronization - future
-10. GL producer write/blit API - future
+9. GL producer blit into target - implemented internally, marks pending wgpu sync
+10. Establish GPU synchronization - future
+11. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

@@ -2,10 +2,9 @@
 
 Apple GL write target plan:
 
-- Phase 14 implements private macOS CGL IOSurface GL write target creation.
+- Phase 15 implements a private macOS GL producer blit from the current `GL_READ_FRAMEBUFFER`.
 - It creates a GL texture and framebuffer internally on macOS only.
-- It does not perform GL producer writes.
-- It does not call glBlitFramebuffer.
+- It can blit color from the currently-bound read framebuffer into the private target.
 - It does not implement per-frame GPU synchronization.
 - It does not expose GL object ids publicly.
 - macOS planned path is CGLTexImageIOSurface2D.
@@ -27,6 +26,21 @@ texturetime-wgpu29 backend implementation. It still does not call CoreVideo
 OpenGL ES texture cache APIs, does not perform blits or producer writes, and
 does not expose GL object names outside the crate.
 
+Phase 15 implements a private macOS GL producer blit from the current
+GL_READ_FRAMEBUFFER into the texturetime-owned IOSurface-backed GL target.
+It does not make the resource safe for wgpu reads. After a successful GL blit,
+the resource enters GlWritePendingWgpuSync. A future phase must establish GPU
+synchronization before wgpu reads.
+
+The source framebuffer id is not accepted by texturetime. The GL producer must
+bind the desired source to GL_READ_FRAMEBUFFER before calling the private blit
+operation. The destination is always the full texturetime-owned target surface;
+partial destination writes are deferred to a later phase.
+
+Phase 15 does not use glFlush, glFinish, GL fence objects, MTLSharedEvent, CPU
+readback, or staging buffers. AccessTracker is used only for CPU-side API
+ordering and does not make GL writes visible to wgpu.
+
 GL target creation temporarily mutates current GL binding state. The
 implementation saves and restores framebuffer and texture-rectangle bindings as
 part of target creation. During creation, callers should still treat the
@@ -47,7 +61,8 @@ macOS:
 - Requires CGLGetCurrentContext to return a non-null current context
 - Creates a private GL texture and framebuffer
 - Checks framebuffer completeness before returning a target owner
-- Requires the producer to write the full surface
+- Provides a private full-surface color blit from current GL_READ_FRAMEBUFFER
+- Marks the resource GlWritePendingWgpuSync after a successful blit
 - Texture rectangle coordinate and sampling semantics are a future API note
 
 iOS:
@@ -75,3 +90,21 @@ Ready preflight requires:
 Readiness is not final shared texture readiness. A created private GL write
 target still needs per-frame GL/wgpu GPU synchronization before the resource can
 be Ready.
+
+## Producer Blit
+
+The Phase 15 blit operation is crate-private and macOS-only. It:
+
+- requires the private target lifecycle to be WrappedForGl
+- requires ResourceInitialization::Initialized
+- requires CrossApiSyncState::Clean before the blit
+- acquires an AccessTracker GL write permit
+- preserves GL draw/read framebuffer binding state
+- binds the private target FBO as GL_DRAW_FRAMEBUFFER
+- leaves the current GL_READ_FRAMEBUFFER as the source
+- performs a color-only full-surface destination blit
+- checks GL error state after the blit
+- sets CrossApiSyncState::GlWritePendingWgpuSync on success
+
+The operation is not a synchronization primitive. The private wgpu texture must
+not be read until a later backend synchronization phase clears the pending state.

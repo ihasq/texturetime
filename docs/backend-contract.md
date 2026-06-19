@@ -55,6 +55,13 @@ arbitrary GLuint imports.
 GL write target creation is separate from GL producer writes and from GPU
 synchronization.
 
+Backend-private GL writes must update cross-API sync state.
+A GL write operation is separate from the future synchronization operation that
+makes the result visible to wgpu.
+
+Backend write APIs must not accept arbitrary GL texture ids as imported shared
+resources.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

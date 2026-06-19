@@ -154,3 +154,13 @@ GL object lifetime invariant:
 GL object deletion requires a current compatible GL context.
 texturetime ties the private macOS GL write target lifetime to a GleamGlContext
 whose CurrentGlContextToken represents that current-context contract.
+
+GL producer write invariant:
+A successful GL blit writes into the IOSurface-backed GL target but does not by
+itself make the private wgpu texture safe to read.
+The resource must enter GlWritePendingWgpuSync until a backend synchronization
+phase establishes visibility and ordering for wgpu.
+
+Source framebuffer invariant:
+texturetime does not own or import the source framebuffer.
+The source must already be bound to GL_READ_FRAMEBUFFER by the GL producer.

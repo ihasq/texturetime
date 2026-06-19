@@ -6,9 +6,10 @@
 use core::fmt;
 
 use texturetime_core::{
-    plan_synchronization, AccessState, AccessTracker, BackendKind, GlWriteTargetReadiness,
-    GlWriteTargetReadinessReport, InteropPath, PlatformKind, ResourceInitialization,
-    ResourceLifecycle, ResourceOwnership, TextureTimeError, TextureTimeFormat,
+    plan_synchronization, AccessState, AccessTracker, BackendKind, CrossApiSyncState, GlBlitFilter,
+    GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
+    PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
+    TextureTimeFormat,
 };
 
 use super::metal::AppleWgpuTextureInspection;
@@ -110,6 +111,79 @@ pub(crate) fn validate_framebuffer_status(status: u32) -> Result<(), TextureTime
     }
 }
 
+#[cfg(feature = "apple-gl-gleam")]
+pub(crate) fn map_gl_blit_filter(filter: GlBlitFilter) -> u32 {
+    match filter {
+        GlBlitFilter::Nearest => gleam::gl::NEAREST,
+        GlBlitFilter::Linear => gleam::gl::LINEAR,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleGlWriteTargetState {
+    lifecycle: ResourceLifecycle,
+    ownership: ResourceOwnership,
+    initialization: ResourceInitialization,
+    sync_state: CrossApiSyncState,
+}
+
+impl AppleGlWriteTargetState {
+    fn ready_for_blit() -> Self {
+        Self {
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::Clean,
+        }
+    }
+}
+
+fn validate_gl_blit_preconditions(
+    state: AppleGlWriteTargetState,
+    source_rect: GlRect,
+) -> Result<(), TextureTimeError> {
+    if state.lifecycle != ResourceLifecycle::WrappedForGl {
+        return Err(TextureTimeError::InvalidGlWrite {
+            backend: BackendKind::Metal,
+            reason: "GL blit requires WrappedForGl lifecycle",
+        });
+    }
+
+    if state.ownership != ResourceOwnership::TextureTimeOwned {
+        return Err(TextureTimeError::InvalidGlWrite {
+            backend: BackendKind::Metal,
+            reason: "GL blit requires texturetime-owned resources",
+        });
+    }
+
+    if state.initialization != ResourceInitialization::Initialized {
+        return Err(TextureTimeError::UninitializedResource {
+            backend: BackendKind::Metal,
+            resource: "macOS CGL IOSurface target",
+        });
+    }
+
+    if state.sync_state != CrossApiSyncState::Clean {
+        return Err(TextureTimeError::SynchronizationRequired {
+            backend: BackendKind::Metal,
+            reason: "GL write target has pending cross-API synchronization",
+        });
+    }
+
+    source_rect.validate_non_empty_for_backend(BackendKind::Metal)
+}
+
+fn apply_successful_gl_blit_state(state: &mut AppleGlWriteTargetState) -> GlWriteOutcome {
+    state.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+    GlWriteOutcome::full_surface_pending_wgpu_sync()
+}
+
+fn begin_gl_blit_access(
+    tracker: &AccessTracker,
+) -> Result<texturetime_core::GlWritePermit<'_>, TextureTimeError> {
+    tracker.begin_gl_write()
+}
+
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AppleGlTextureName(u32);
@@ -166,6 +240,7 @@ pub(crate) struct AppleGlWriteTargetAllocation<'a, 'gl> {
     lifecycle: ResourceLifecycle,
     ownership: ResourceOwnership,
     initialization: ResourceInitialization,
+    sync_state: CrossApiSyncState,
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
@@ -179,7 +254,25 @@ impl fmt::Debug for AppleGlWriteTargetAllocation<'_, '_> {
             .field("lifecycle", &self.lifecycle)
             .field("ownership", &self.ownership)
             .field("initialization", &self.initialization)
+            .field("sync_state", &self.sync_state)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl AppleGlWriteTargetAllocation<'_, '_> {
+    fn blit_state(&self) -> AppleGlWriteTargetState {
+        AppleGlWriteTargetState {
+            lifecycle: self.lifecycle,
+            ownership: self.ownership,
+            initialization: self.initialization,
+            sync_state: self.sync_state,
+        }
+    }
+
+    fn record_successful_blit(&mut self) -> GlWriteOutcome {
+        self.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+        GlWriteOutcome::full_surface_pending_wgpu_sync()
     }
 }
 
@@ -502,6 +595,62 @@ impl Drop for GlBindingStateRestore<'_> {
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+// OpenGL 3.0 GL_DRAW_FRAMEBUFFER. gleam 0.15 does not expose this split target
+// consistently across source-generated bindings.
+const GL_DRAW_FRAMEBUFFER: gleam::gl::GLenum = 0x8CA9;
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+// OpenGL 3.0 GL_READ_FRAMEBUFFER.
+const GL_READ_FRAMEBUFFER: gleam::gl::GLenum = 0x8CA8;
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+// OpenGL 3.0 GL_DRAW_FRAMEBUFFER_BINDING.
+const GL_DRAW_FRAMEBUFFER_BINDING: gleam::gl::GLenum = 0x8CA6;
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+// OpenGL 3.0 GL_READ_FRAMEBUFFER_BINDING.
+const GL_READ_FRAMEBUFFER_BINDING: gleam::gl::GLenum = 0x8CAA;
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+// OpenGL GL_COLOR_BUFFER_BIT.
+const GL_COLOR_BUFFER_BIT: gleam::gl::GLbitfield = 0x0000_4000;
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+// OpenGL GL_NO_ERROR.
+const GL_NO_ERROR: gleam::gl::GLenum = 0;
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+struct GlFramebufferBindingRestore<'gl> {
+    gl: &'gl dyn gleam::gl::Gl,
+    draw_framebuffer_binding: u32,
+    read_framebuffer_binding: u32,
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl<'gl> GlFramebufferBindingRestore<'gl> {
+    fn capture(gl: &'gl dyn gleam::gl::Gl) -> Result<Self, TextureTimeError> {
+        Ok(Self {
+            gl,
+            draw_framebuffer_binding: read_non_negative_gl_binding(
+                gl,
+                GL_DRAW_FRAMEBUFFER_BINDING,
+                "current draw framebuffer binding must be non-negative",
+            )?,
+            read_framebuffer_binding: read_non_negative_gl_binding(
+                gl,
+                GL_READ_FRAMEBUFFER_BINDING,
+                "current read framebuffer binding must be non-negative",
+            )?,
+        })
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+impl Drop for GlFramebufferBindingRestore<'_> {
+    fn drop(&mut self) {
+        self.gl
+            .bind_framebuffer(GL_DRAW_FRAMEBUFFER, self.draw_framebuffer_binding);
+        self.gl
+            .bind_framebuffer(GL_READ_FRAMEBUFFER, self.read_framebuffer_binding);
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 fn read_non_negative_gl_binding(
     gl: &dyn gleam::gl::Gl,
     name: gleam::gl::GLenum,
@@ -519,6 +668,39 @@ fn read_non_negative_gl_binding(
         resource: "GL binding state",
         reason,
     })
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn target_extent_as_gl_rect(
+    width: u32,
+    height: u32,
+) -> Result<(gleam::gl::GLint, gleam::gl::GLint), TextureTimeError> {
+    let width =
+        gleam::gl::GLint::try_from(width).map_err(|_| TextureTimeError::InvalidGlWrite {
+            backend: BackendKind::Metal,
+            reason: "GL target width does not fit GLint",
+        })?;
+    let height =
+        gleam::gl::GLint::try_from(height).map_err(|_| TextureTimeError::InvalidGlWrite {
+            backend: BackendKind::Metal,
+            reason: "GL target height does not fit GLint",
+        })?;
+
+    Ok((width, height))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn check_gl_blit_error(gl: &dyn gleam::gl::Gl) -> Result<(), TextureTimeError> {
+    let error = gl.get_error();
+    if error == GL_NO_ERROR {
+        Ok(())
+    } else {
+        Err(TextureTimeError::GlWriteFailed {
+            backend: BackendKind::Metal,
+            operation: "glBlitFramebuffer",
+            reason: "OpenGL error after blit",
+        })
+    }
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
@@ -654,7 +836,43 @@ pub(crate) fn create_macos_cgl_write_target_with_gleam<'a, 'gl>(
         lifecycle: ResourceLifecycle::WrappedForGl,
         ownership: ResourceOwnership::TextureTimeOwned,
         initialization: ResourceInitialization::Initialized,
+        sync_state: CrossApiSyncState::Clean,
     })
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn blit_current_read_framebuffer_to_macos_cgl_target(
+    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+    source_rect: GlRect,
+    filter: GlBlitFilter,
+) -> Result<GlWriteOutcome, TextureTimeError> {
+    validate_gl_blit_preconditions(target.blit_state(), source_rect)?;
+    let (dst_x1, dst_y1) = target_extent_as_gl_rect(target.width, target.height)?;
+
+    {
+        let _permit = begin_gl_blit_access(tracker)?;
+        let _cgl_context = macos_cgl::current_context()?;
+        let gl = target.gl.gl();
+        let _restore = GlFramebufferBindingRestore::capture(gl)?;
+
+        gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, target.framebuffer.raw());
+        gl.blit_framebuffer(
+            source_rect.x0,
+            source_rect.y0,
+            source_rect.x1,
+            source_rect.y1,
+            0,
+            0,
+            dst_x1,
+            dst_y1,
+            GL_COLOR_BUFFER_BIT,
+            map_gl_blit_filter(filter),
+        );
+        check_gl_blit_error(gl)?;
+    }
+
+    Ok(target.record_successful_blit())
 }
 
 #[cfg(test)]
@@ -872,6 +1090,127 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "apple-gl-gleam")]
+    #[test]
+    fn gl_blit_filter_mapping_is_explicit() {
+        assert_eq!(
+            map_gl_blit_filter(GlBlitFilter::Nearest),
+            gleam::gl::NEAREST
+        );
+        assert_eq!(map_gl_blit_filter(GlBlitFilter::Linear), gleam::gl::LINEAR);
+    }
+
+    #[test]
+    fn created_gl_target_state_starts_clean() {
+        let state = AppleGlWriteTargetState::ready_for_blit();
+
+        assert_eq!(state.sync_state, CrossApiSyncState::Clean);
+        validate_gl_blit_preconditions(state, GlRect::new(0, 0, 64, 32)).unwrap();
+    }
+
+    #[test]
+    fn successful_gl_blit_state_marks_pending_wgpu_sync() {
+        let mut state = AppleGlWriteTargetState::ready_for_blit();
+        let outcome = apply_successful_gl_blit_state(&mut state);
+
+        assert_eq!(state.sync_state, CrossApiSyncState::GlWritePendingWgpuSync);
+        assert_eq!(
+            outcome.sync_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+        assert!(outcome.wrote_full_surface);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn empty_gl_blit_source_rect_is_rejected() {
+        let state = AppleGlWriteTargetState::ready_for_blit();
+        let error = validate_gl_blit_preconditions(state, GlRect::new(0, 0, 0, 32)).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidGlWrite {
+                backend: BackendKind::Metal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn target_cannot_blit_when_sync_is_pending() {
+        let mut state = AppleGlWriteTargetState::ready_for_blit();
+        state.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+
+        let error = validate_gl_blit_preconditions(state, GlRect::new(0, 0, 64, 32)).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::SynchronizationRequired {
+                backend: BackendKind::Metal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn target_cannot_blit_when_lifecycle_is_not_wrapped_for_gl() {
+        let mut state = AppleGlWriteTargetState::ready_for_blit();
+        state.lifecycle = ResourceLifecycle::WrappedForWgpu;
+
+        let error = validate_gl_blit_preconditions(state, GlRect::new(0, 0, 64, 32)).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidGlWrite {
+                backend: BackendKind::Metal,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn target_cannot_blit_when_not_initialized() {
+        let mut state = AppleGlWriteTargetState::ready_for_blit();
+        state.initialization = ResourceInitialization::Uninitialized;
+
+        let error = validate_gl_blit_preconditions(state, GlRect::new(0, 0, 64, 32)).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::UninitializedResource {
+                backend: BackendKind::Metal,
+                resource: "macOS CGL IOSurface target",
+            }
+        ));
+    }
+
+    #[test]
+    fn access_tracker_conflict_rejects_gl_blit_access() {
+        let tracker = AccessTracker::new();
+        let _read = tracker.begin_wgpu_read().unwrap();
+
+        let error = begin_gl_blit_access(&tracker).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::WgpuReading,
+                requested: AccessState::GlWriting
+            }
+        ));
+    }
+
+    #[test]
+    fn failure_path_does_not_change_sync_state() {
+        let state = AppleGlWriteTargetState::ready_for_blit();
+        let before = state.sync_state;
+
+        let error = validate_gl_blit_preconditions(state, GlRect::new(1, 1, 1, 8)).unwrap_err();
+
+        assert!(matches!(error, TextureTimeError::InvalidGlWrite { .. }));
+        assert_eq!(state.sync_state, before);
+    }
+
     #[test]
     fn recipe_steps_are_planning_only() {
         assert_eq!(
@@ -943,9 +1282,9 @@ mod tests {
             .expect("Apple GL backend source must be readable");
         assert!(apple_gl.contains("CGLTexImageIOSurface2D"));
         assert!(apple_gl.contains("CGLGetCurrentContext"));
-        assert!(!apple_gl.contains(&["glBlit", "Framebuffer"].concat()));
+        assert!(apple_gl.contains(&["glBlit", "Framebuffer"].concat()));
         assert!(!apple_gl.contains(&["glRead", "Pixels"].concat()));
-        assert!(!apple_gl.contains(&[".blit", "_framebuffer"].concat()));
+        assert!(apple_gl.contains(&[".blit", "_framebuffer"].concat()));
         assert!(!apple_gl.contains(&[".flush", "("].concat()));
     }
 
@@ -959,27 +1298,29 @@ mod tests {
         ];
 
         for source in public_sources {
-            for forbidden in [
-                "GLuint",
-                "GlTextureId",
-                "GlFramebufferId",
-                "AppleGlTextureName",
-                "AppleGlFramebufferName",
-                "AppleGlWriteTargetAllocation",
-                "pub struct GlWriteTarget",
-                "gl_texture_id",
-                "framebuffer_id",
-                "IOSurfaceRef",
-                "IOSurfaceID",
-                "MTLTexture",
-                "MTLDevice",
-                "CGLContextObj",
-                "CFTypeRef",
-                "raw_iosurface",
-                "raw_mtl_texture",
-                "pub fn wgpu_texture",
-            ] {
-                assert!(!source.contains(forbidden));
+            let forbidden = [
+                "GLuint".to_owned(),
+                "GlTextureId".to_owned(),
+                "GlFramebufferId".to_owned(),
+                "AppleGlTextureName".to_owned(),
+                "AppleGlFramebufferName".to_owned(),
+                "AppleGlWriteTargetAllocation".to_owned(),
+                "pub struct GlWriteTarget".to_owned(),
+                "gl_texture_id".to_owned(),
+                "framebuffer_id".to_owned(),
+                "IOSurfaceRef".to_owned(),
+                "IOSurfaceID".to_owned(),
+                "MTLTexture".to_owned(),
+                "MTLDevice".to_owned(),
+                "CGLContextObj".to_owned(),
+                "CFTypeRef".to_owned(),
+                "raw_iosurface".to_owned(),
+                "raw_mtl_texture".to_owned(),
+                ["pub fn ", "wgpu_texture"].concat(),
+            ];
+
+            for forbidden in forbidden {
+                assert!(!source.contains(&forbidden));
             }
         }
     }
