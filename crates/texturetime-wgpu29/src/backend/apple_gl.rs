@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 use core::fmt;
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+use std::cell::Cell;
 
 use texturetime_core::{
     plan_synchronization, AccessState, AccessTracker, BackendKind, CrossApiSyncOutcome,
@@ -1636,8 +1638,8 @@ impl fmt::Debug for AppleGlFramebufferName {
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-pub(crate) struct AppleGlWriteTargetAllocation<'a, 'gl> {
-    wgpu: &'a super::metal::AppleWgpuTextureAllocation,
+pub(crate) struct AppleGlWriteTargetAllocation<'gl> {
+    backing: super::metal::AppleWgpuTextureAllocation,
     gl: &'gl texturetime_gleam::GleamGlContext<'gl>,
     texture: AppleGlTextureName,
     framebuffer: AppleGlFramebufferName,
@@ -1647,7 +1649,7 @@ pub(crate) struct AppleGlWriteTargetAllocation<'a, 'gl> {
     lifecycle: ResourceLifecycle,
     ownership: ResourceOwnership,
     initialization: ResourceInitialization,
-    sync_state: CrossApiSyncState,
+    sync_state: Cell<CrossApiSyncState>,
 }
 
 pub(crate) struct AppleWgpuReadLease<'lease, T, V = wgpu::TextureView> {
@@ -1755,7 +1757,7 @@ impl AppleWgpuSamplingPipelinePackage {
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-impl fmt::Debug for AppleGlWriteTargetAllocation<'_, '_> {
+impl fmt::Debug for AppleGlWriteTargetAllocation<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppleGlWriteTargetAllocation")
             .field("width", &self.width)
@@ -1765,31 +1767,43 @@ impl fmt::Debug for AppleGlWriteTargetAllocation<'_, '_> {
             .field("lifecycle", &self.lifecycle)
             .field("ownership", &self.ownership)
             .field("initialization", &self.initialization)
-            .field("sync_state", &self.sync_state)
+            .field("sync_state", &self.sync_state())
             .finish_non_exhaustive()
     }
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-impl AppleGlWriteTargetAllocation<'_, '_> {
+impl AppleGlWriteTargetAllocation<'_> {
+    pub(crate) fn backing(&self) -> &super::metal::AppleWgpuTextureAllocation {
+        &self.backing
+    }
+
+    pub(crate) fn backing_mut(&mut self) -> &mut super::metal::AppleWgpuTextureAllocation {
+        &mut self.backing
+    }
+
+    fn sync_state(&self) -> CrossApiSyncState {
+        self.sync_state.get()
+    }
+
     fn blit_state(&self) -> AppleGlWriteTargetState {
         AppleGlWriteTargetState {
             lifecycle: self.lifecycle,
             ownership: self.ownership,
             initialization: self.initialization,
-            sync_state: self.sync_state,
+            sync_state: self.sync_state(),
         }
     }
 
     fn read_lease_state(&self, access_state: AccessState) -> AppleWgpuReadLeaseState {
-        let backing = self.wgpu.read_texture_inspection();
+        let backing = self.backing.read_texture_inspection();
         AppleWgpuReadLeaseState {
             target_lifecycle: self.lifecycle,
             backing_lifecycle: backing.lifecycle,
             ownership: backing.ownership,
             initialization: backing.initialization,
             access_state,
-            sync_state: self.sync_state,
+            sync_state: self.sync_state(),
             descriptor_matches: backing.descriptor_matches,
             texture_usage_allows_binding: backing.texture_usage_allows_binding,
         }
@@ -1807,7 +1821,7 @@ impl AppleGlWriteTargetAllocation<'_, '_> {
             ownership: self.ownership,
             initialization: self.initialization,
             access_state,
-            sync_state: self.sync_state,
+            sync_state: self.sync_state(),
             output_view_provided,
             queue_provided,
             gl_context_current,
@@ -1820,38 +1834,42 @@ impl AppleGlWriteTargetAllocation<'_, '_> {
     }
 
     fn record_successful_blit(&mut self) -> GlWriteOutcome {
-        self.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+        self.sync_state
+            .set(CrossApiSyncState::GlWritePendingWgpuSync);
         GlWriteOutcome::full_surface_pending_wgpu_sync()
     }
 
     fn record_successful_gl_to_wgpu_sync(&mut self) -> CrossApiSyncOutcome {
-        let previous_state = self.sync_state;
-        self.sync_state = CrossApiSyncState::Clean;
+        let previous_state = self.sync_state();
+        self.sync_state.set(CrossApiSyncState::Clean);
         CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(previous_state)
     }
 
-    fn mark_wgpu_read_submission_pending(&mut self) -> CrossApiSyncState {
-        let previous_state = self.sync_state;
-        self.sync_state = CrossApiSyncState::WgpuReadPendingGlSync;
+    fn mark_wgpu_read_submission_pending(&self) -> CrossApiSyncState {
+        let previous_state = self.sync_state();
+        self.sync_state
+            .set(CrossApiSyncState::WgpuReadPendingGlSync);
         previous_state
     }
 
     fn record_successful_wgpu_submission_completion(
-        &mut self,
+        &self,
         previous_sync_state: CrossApiSyncState,
     ) -> WgpuCommandSubmissionOutcome {
-        self.sync_state = CrossApiSyncState::Clean;
+        self.sync_state.set(CrossApiSyncState::Clean);
         WgpuCommandSubmissionOutcome::blocking_device_poll_success(previous_sync_state)
     }
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-impl Drop for AppleGlWriteTargetAllocation<'_, '_> {
+impl Drop for AppleGlWriteTargetAllocation<'_> {
     fn drop(&mut self) {
         // The target lifetime is tied to GleamGlContext, whose
         // CurrentGlContextToken asserts currentness for this lifetime. GL
         // object deletion remains backend-private and does not expose object
-        // names publicly.
+        // names publicly. This owning target deletes GL objects first while
+        // the backing IOSurface/Metal/wgpu chain is still alive; after this
+        // Drop body returns, the backing allocation field drops normally.
         let gl = self.gl.gl();
         gl.delete_framebuffers(&[self.framebuffer.raw()]);
         gl.delete_textures(&[self.texture.raw()]);
@@ -2410,13 +2428,13 @@ fn delete_framebuffer_name(gl: &dyn gleam::gl::Gl, framebuffer: AppleGlFramebuff
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-pub(crate) fn create_macos_cgl_write_target_with_gleam<'a, 'gl>(
-    allocation: &'a super::metal::AppleWgpuTextureAllocation,
+pub(crate) fn create_macos_cgl_write_target_with_gleam<'gl>(
+    backing: super::metal::AppleWgpuTextureAllocation,
     gl_context: &'gl texturetime_gleam::GleamGlContext<'gl>,
     tracker: Option<&AccessTracker>,
-) -> Result<AppleGlWriteTargetAllocation<'a, 'gl>, TextureTimeError> {
+) -> Result<AppleGlWriteTargetAllocation<'gl>, TextureTimeError> {
     let report = evaluate_apple_gl_write_target_readiness_with_gleam(
-        allocation,
+        &backing,
         gl_context,
         PlatformKind::MacOS,
         tracker,
@@ -2428,7 +2446,7 @@ pub(crate) fn create_macos_cgl_write_target_with_gleam<'a, 'gl>(
         });
     }
 
-    let recipe = describe_apple_gl_write_target_recipe(allocation, PlatformKind::MacOS)?;
+    let recipe = describe_apple_gl_write_target_recipe(&backing, PlatformKind::MacOS)?;
     if recipe.binding_path != AppleGlBindingPath::MacOsCglTexImageIoSurface2D
         || recipe.texture_target != AppleGlTextureTarget::TextureRectangle
     {
@@ -2453,7 +2471,7 @@ pub(crate) fn create_macos_cgl_write_target_with_gleam<'a, 'gl>(
         pixel_format,
         recipe.width,
         recipe.height,
-        allocation.iosurface_for_cgl_binding(),
+        backing.iosurface_for_cgl_binding(),
         0,
     ) {
         delete_texture_name(gl, texture);
@@ -2486,7 +2504,7 @@ pub(crate) fn create_macos_cgl_write_target_with_gleam<'a, 'gl>(
     }
 
     Ok(AppleGlWriteTargetAllocation {
-        wgpu: allocation,
+        backing,
         gl: gl_context,
         texture,
         framebuffer,
@@ -2496,13 +2514,13 @@ pub(crate) fn create_macos_cgl_write_target_with_gleam<'a, 'gl>(
         lifecycle: ResourceLifecycle::WrappedForGl,
         ownership: ResourceOwnership::TextureTimeOwned,
         initialization: ResourceInitialization::Initialized,
-        sync_state: CrossApiSyncState::Clean,
+        sync_state: Cell::new(CrossApiSyncState::Clean),
     })
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn blit_current_read_framebuffer_to_macos_cgl_target(
-    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    target: &mut AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
     source_rect: GlRect,
     filter: GlBlitFilter,
@@ -2537,7 +2555,7 @@ pub(crate) fn blit_current_read_framebuffer_to_macos_cgl_target(
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn synchronize_macos_gl_write_for_wgpu_read(
-    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    target: &mut AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
     config: CrossApiSyncWaitConfig,
 ) -> Result<CrossApiSyncOutcome, TextureTimeError> {
@@ -2554,27 +2572,24 @@ pub(crate) fn synchronize_macos_gl_write_for_wgpu_read(
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn evaluate_private_wgpu_read_lease_readiness_for_macos_target(
-    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    target: &AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
 ) -> WgpuReadLeaseReadinessReport {
     evaluate_apple_wgpu_read_lease_readiness_from_state(target.read_lease_state(tracker.state()))
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-pub(crate) fn begin_private_wgpu_read_lease_for_macos_target<'lease, 'resource, 'gl>(
-    target: &AppleGlWriteTargetAllocation<'resource, 'gl>,
+pub(crate) fn begin_private_wgpu_read_lease_for_macos_target<'lease, 'gl>(
+    target: &'lease AppleGlWriteTargetAllocation<'gl>,
     tracker: &'lease AccessTracker,
-) -> Result<AppleWgpuReadLease<'lease, super::metal::AppleWgpuTextureAllocation>, TextureTimeError>
-where
-    'resource: 'lease,
-{
+) -> Result<AppleWgpuReadLease<'lease, AppleGlWriteTargetAllocation<'gl>>, TextureTimeError> {
     let state = target.read_lease_state(tracker.state());
     validate_apple_wgpu_read_lease_preconditions(state)?;
     let permit = begin_wgpu_read_lease_access(tracker)?;
-    let view = super::metal::create_private_sampled_texture_view(target.wgpu)?;
+    let view = super::metal::create_private_sampled_texture_view(target.backing())?;
 
     Ok(AppleWgpuReadLease {
-        target: target.wgpu,
+        target,
         view,
         permit,
         outcome: successful_wgpu_read_lease_outcome(),
@@ -2583,7 +2598,7 @@ where
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn evaluate_private_sampled_binding_readiness_for_macos_target(
-    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    target: &AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
     _sampler_plan: WgpuSamplerPlan,
 ) -> WgpuSampledBindingReadinessReport {
@@ -2696,18 +2711,15 @@ fn create_private_sampled_bind_group(
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-pub(crate) fn create_private_sampled_binding_package_for_macos_target<'lease, 'resource, 'gl>(
+pub(crate) fn create_private_sampled_binding_package_for_macos_target<'lease, 'gl>(
     adapter: &crate::Wgpu29Adapter<'_>,
-    target: &AppleGlWriteTargetAllocation<'resource, 'gl>,
+    target: &'lease AppleGlWriteTargetAllocation<'gl>,
     tracker: &'lease AccessTracker,
     sampler_plan: WgpuSamplerPlan,
 ) -> Result<
-    AppleWgpuSampledBindingPackage<'lease, super::metal::AppleWgpuTextureAllocation>,
+    AppleWgpuSampledBindingPackage<'lease, AppleGlWriteTargetAllocation<'gl>>,
     TextureTimeError,
->
-where
-    'resource: 'lease,
-{
+> {
     let report =
         evaluate_private_sampled_binding_readiness_for_macos_target(target, tracker, sampler_plan);
     validate_apple_wgpu_sampled_binding_readiness_report(&report)?;
@@ -2916,12 +2928,12 @@ pub(crate) fn submit_private_sampled_render_pass_for_macos_target<T>(
         wgpu::TextureView,
     >,
     pipeline_package: &AppleWgpuSamplingPipelinePackage,
-    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    target: &AppleGlWriteTargetAllocation<'_>,
     target_plan: Wgpu29RenderTargetPlan,
     wait_config: WgpuSubmissionWaitConfig,
 ) -> Result<WgpuCommandSubmissionOutcome, TextureTimeError> {
     validate_wgpu_submission_wait_config(wait_config)?;
-    if target.sync_state != CrossApiSyncState::Clean {
+    if target.sync_state() != CrossApiSyncState::Clean {
         return Err(TextureTimeError::WgpuCommandSubmissionUnavailable {
             backend: BackendKind::Metal,
             reason: "private command submission requires Clean synchronization state",
@@ -2942,7 +2954,7 @@ pub(crate) fn submit_private_sampled_render_pass_for_macos_target<T>(
         target_plan,
     )?;
     validate_wgpu_command_submission_contract(
-        target.sync_state,
+        target.sync_state(),
         binding_package.outcome(),
         pipeline_package.outcome,
         render_pass_outcome,
@@ -2978,7 +2990,7 @@ pub(crate) fn submit_private_sampled_render_pass_for_macos_target<T>(
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn evaluate_private_macos_apple_frame_pipeline_readiness(
-    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    target: &AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
     output_view_provided: bool,
     queue_provided: bool,
@@ -2997,7 +3009,7 @@ pub(crate) fn run_private_macos_apple_frame_pipeline(
     adapter: &crate::Wgpu29Adapter<'_>,
     queue: &wgpu::Queue,
     output_view: &wgpu::TextureView,
-    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    target: &mut AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
     config: FramePipelineConfig,
 ) -> Result<FramePipelineOutcome, TextureTimeError> {
@@ -3022,7 +3034,7 @@ pub(crate) fn run_private_macos_apple_frame_pipeline(
             "GL producer blit failed",
         )
     })?;
-    if target.sync_state != CrossApiSyncState::GlWritePendingWgpuSync {
+    if target.sync_state() != CrossApiSyncState::GlWritePendingWgpuSync {
         return Err(frame_pipeline_stage_error(
             FramePipelineStage::GlProducerBlit,
             "GL producer blit did not mark pending wgpu synchronization",
@@ -3037,7 +3049,7 @@ pub(crate) fn run_private_macos_apple_frame_pipeline(
                     "GL-to-wgpu synchronization failed",
                 )
             })?;
-    if target.sync_state != CrossApiSyncState::Clean {
+    if target.sync_state() != CrossApiSyncState::Clean {
         return Err(frame_pipeline_stage_error(
             FramePipelineStage::GlToWgpuSynchronization,
             "GL-to-wgpu synchronization did not return the resource to Clean",
@@ -3088,7 +3100,7 @@ pub(crate) fn run_private_macos_apple_frame_pipeline(
             "private wgpu command submission failed",
         )
     })?;
-    if target.sync_state != CrossApiSyncState::Clean {
+    if target.sync_state() != CrossApiSyncState::Clean {
         return Err(frame_pipeline_stage_error(
             FramePipelineStage::WgpuSubmission,
             "private wgpu submission did not return the resource to Clean",
@@ -3113,7 +3125,7 @@ pub(crate) fn run_private_macos_apple_frame_pipeline(
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn evaluate_private_macos_apple_surface_frame_readiness(
-    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    target: &AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
     config: SurfaceFrameConfig,
     surface_provided: bool,
@@ -3143,7 +3155,7 @@ pub(crate) fn run_private_macos_apple_surface_frame(
     adapter: &crate::Wgpu29Adapter<'_>,
     surface: &wgpu::Surface<'_>,
     queue: &wgpu::Queue,
-    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    target: &mut AppleGlWriteTargetAllocation<'_>,
     tracker: &AccessTracker,
     config: SurfaceFrameConfig,
 ) -> Result<SurfaceFrameOutcome, TextureTimeError> {
@@ -3304,21 +3316,145 @@ pub(crate) fn evaluate_private_macos_apple_resource_construction_readiness(
 }
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
-pub(crate) fn construct_private_macos_apple_gl_wgpu_target(
-    _adapter: &crate::Wgpu29Adapter<'_>,
+pub(crate) fn construct_private_macos_apple_gl_wgpu_target<'gl>(
+    adapter: &crate::Wgpu29Adapter<'_>,
     build_plan: &crate::Wgpu29BuildPlan,
-    _gl: &texturetime_gleam::GleamGlContext<'_>,
+    gl: &'gl texturetime_gleam::GleamGlContext<'gl>,
     config: ResourceConstructionConfig,
-) -> Result<ResourceConstructionOutcome, TextureTimeError> {
+) -> Result<
+    (
+        AppleGlWriteTargetAllocation<'gl>,
+        ResourceConstructionOutcome,
+    ),
+    TextureTimeError,
+> {
     validate_resource_construction_config(config)?;
+
+    if build_plan.interop.backend != BackendKind::Metal {
+        return Err(TextureTimeError::ResourceConstructionUnavailable {
+            backend: build_plan.interop.backend,
+            platform: build_plan.interop.platform,
+            reason: "private Apple construction requires Metal backend",
+        });
+    }
+
+    if build_plan.interop.platform != PlatformKind::MacOS {
+        return Err(TextureTimeError::ResourceConstructionUnavailable {
+            backend: BackendKind::Metal,
+            platform: build_plan.interop.platform,
+            reason: "private Apple construction is implemented only for macOS",
+        });
+    }
+
+    if build_plan.lifecycle != ResourceLifecycle::Planned {
+        return Err(resource_construction_stage_error(
+            ResourceConstructionStage::PlanSharedTexture,
+            "private Apple construction requires Planned lifecycle",
+        ));
+    }
+
+    if build_plan.ownership != ResourceOwnership::TextureTimeOwned {
+        return Err(resource_construction_stage_error(
+            ResourceConstructionStage::PlanSharedTexture,
+            "private Apple construction requires texturetime-owned resources",
+        ));
+    }
+
     let report = evaluate_private_macos_apple_resource_construction_readiness(build_plan, true);
     validate_apple_resource_construction_readiness_report(&report)?;
 
-    Err(TextureTimeError::ResourceConstructionUnavailable {
-        backend: BackendKind::Metal,
-        platform: PlatformKind::MacOS,
-        reason: "safe Apple resource chain ownership is ADR-deferred",
-    })
+    let _native_construction = build_plan.describe_native_construction().map_err(|_| {
+        resource_construction_stage_error(
+            ResourceConstructionStage::PlanSharedTexture,
+            "native construction description failed",
+        )
+    })?;
+    let _metal_recipe = super::metal::describe_apple_metal_recipe(build_plan).map_err(|_| {
+        resource_construction_stage_error(
+            ResourceConstructionStage::PlanSharedTexture,
+            "Apple Metal recipe planning failed",
+        )
+    })?;
+
+    let iosurface = super::metal::allocate_iosurface_for_plan(build_plan).map_err(|_| {
+        resource_construction_stage_error(
+            ResourceConstructionStage::AllocateNativeStorage,
+            "IOSurface allocation failed",
+        )
+    })?;
+    let mut metal_texture = super::metal::create_metal_texture_for_iosurface(adapter, iosurface)
+        .map_err(|_| {
+            resource_construction_stage_error(
+                ResourceConstructionStage::CreateNativeTextureView,
+                "IOSurface-backed Metal texture creation failed",
+            )
+        })?;
+
+    super::metal::initialize_apple_metal_texture_with_clear(
+        adapter,
+        &mut metal_texture,
+        super::metal::AppleMetalInitializationConfig {
+            strategy: config.initialization_strategy,
+            clear_color: config.clear_color,
+        },
+    )
+    .map_err(|_| {
+        resource_construction_stage_error(
+            ResourceConstructionStage::InitializeNativeContents,
+            "Metal texture initialization failed",
+        )
+    })?;
+
+    let wrap_report =
+        super::metal::evaluate_apple_wgpu_wrap_readiness(adapter, &metal_texture, build_plan);
+    if wrap_report.readiness != texturetime_core::WgpuWrapReadiness::Ready {
+        return Err(resource_construction_stage_error(
+            ResourceConstructionStage::WrapForWgpu,
+            "wgpu wrapping readiness was not Ready",
+        ));
+    }
+
+    let wgpu_backing = super::metal::wrap_initialized_apple_metal_texture_with_wgpu(
+        adapter,
+        metal_texture,
+        build_plan,
+    )
+    .map_err(|_| {
+        resource_construction_stage_error(
+            ResourceConstructionStage::WrapForWgpu,
+            "private wgpu texture wrapping failed",
+        )
+    })?;
+
+    let _gl_recipe = describe_apple_gl_write_target_recipe(&wgpu_backing, PlatformKind::MacOS)
+        .map_err(|_| {
+            resource_construction_stage_error(
+                ResourceConstructionStage::CreateGlWriteTarget,
+                "Apple GL write target recipe planning failed",
+            )
+        })?;
+    let gl_report = evaluate_apple_gl_write_target_readiness_with_gleam(
+        &wgpu_backing,
+        gl,
+        PlatformKind::MacOS,
+        None,
+    );
+    if gl_report.readiness != GlWriteTargetReadiness::Ready {
+        return Err(resource_construction_stage_error(
+            ResourceConstructionStage::CreateGlWriteTarget,
+            "Apple GL write target readiness was not Ready",
+        ));
+    }
+
+    let target =
+        create_macos_cgl_write_target_with_gleam(wgpu_backing, gl, None).map_err(|_| {
+            resource_construction_stage_error(
+                ResourceConstructionStage::CreateGlWriteTarget,
+                "private macOS CGL IOSurface GL target creation failed",
+            )
+        })?;
+
+    Ok((target, successful_resource_construction_outcome()))
 }
 
 #[cfg(test)]
@@ -4916,15 +5052,19 @@ mod tests {
     }
 
     #[test]
-    fn adr_documents_resource_chain_ownership_blocker() {
+    fn adr_documents_accepted_resource_chain_ownership_model() {
         let adr = std::fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../docs/adr/0008-apple-resource-chain-ownership.md"),
         )
-        .expect("Phase 24 ownership ADR must be readable");
+        .expect("Phase 25 ownership ADR must be readable");
 
-        assert!(adr.contains("Current resource ownership graph"));
-        assert!(adr.contains("self-referential"));
+        assert!(adr.contains("Accepted in Phase 25"));
+        assert!(adr.contains("AppleGlWriteTargetAllocation"));
+        assert!(adr.contains("owns AppleWgpuTextureAllocation"));
+        assert!(adr.contains("GL target no longer borrows"));
+        assert!(adr.contains("Read leases borrow the owning GL target"));
+        assert!(adr.contains("No self-referential struct is required"));
         assert!(adr.contains("unsafe lifetime extension"));
         assert!(adr.contains("raw IOSurface, Metal, GL, and wgpu handles private"));
         assert!(adr.contains("public facade still exposes no IOSurface"));
@@ -5383,8 +5523,14 @@ mod tests {
             .map(|offset| construction_start + offset)
             .expect("Phase 24 private construction boundary end marker must exist");
         let construction = &apple_gl[construction_start..construction_end];
-        assert!(construction.contains("ResourceConstructionUnavailable"));
-        assert!(construction.contains("ADR-deferred"));
+        assert!(construction.contains("AppleGlWriteTargetAllocation<'gl>"));
+        assert!(construction.contains("ResourceConstructionOutcome"));
+        assert!(construction.contains("allocate_iosurface_for_plan"));
+        assert!(construction.contains("create_metal_texture_for_iosurface"));
+        assert!(construction.contains("initialize_apple_metal_texture_with_clear"));
+        assert!(construction.contains("wrap_initialized_apple_metal_texture_with_wgpu"));
+        assert!(construction.contains("create_macos_cgl_write_target_with_gleam"));
+        assert!(!construction.contains("ADR-deferred"));
         for forbidden in [
             "IOSurfaceRef::new".to_owned(),
             "newTextureWithDescriptor_iosurface_plane".to_owned(),
@@ -5425,9 +5571,22 @@ mod tests {
             ["Box::", "leak"].concat(),
             ["static ", "mut"].concat(),
             ["OnceCell<&", "'static"].concat(),
+            ["raw", " pointer owner/borrower"].concat(),
         ] {
             assert!(!apple_gl.contains(&forbidden));
         }
+
+        let gl_target_definition = apple_gl
+            .split("pub(crate) struct AppleGlWriteTargetAllocation<'gl>")
+            .nth(1)
+            .and_then(|tail| tail.split("\n}\n").next())
+            .expect("Apple GL target allocation definition must exist");
+        assert!(gl_target_definition.contains("backing: super::metal::AppleWgpuTextureAllocation"));
+        assert!(!gl_target_definition.contains("&'gl super::metal::AppleWgpuTextureAllocation"));
+        assert!(!gl_target_definition.contains("&'a super::metal::AppleWgpuTextureAllocation"));
+        assert!(!gl_target_definition.contains("&super::metal::AppleWgpuTextureAllocation"));
+        assert!(apple_gl
+            .contains("Result<AppleWgpuReadLease<'lease, AppleGlWriteTargetAllocation<'gl>>"));
     }
 
     #[test]

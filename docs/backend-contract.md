@@ -125,6 +125,10 @@ or public resource handles.
 Construction is separate from frame execution, surface presentation, and public
 SharedTexture construction.
 
+Backend-private resource aggregates must use ordinary Rust ownership.
+They must not use lifetime extension or self-referential patterns to expose
+internal handles.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

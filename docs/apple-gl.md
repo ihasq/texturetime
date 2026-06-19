@@ -230,13 +230,11 @@ change the GL producer contract.
 ## Private resource construction
 
 Phase 24 may create the private macOS GL write target as part of resource
-construction once the Apple resource-chain ownership model is made
-non-self-referential.
+construction. Phase 25 resolves the resource-chain ownership model by making
+the GL target own the private wgpu/Metal/IOSurface backing chain.
 
 It still does not perform GL producer writes. The source framebuffer remains
 caller-bound during later frame execution.
 
-The all-in-one construction return shape is ADR-deferred in
-`docs/adr/0008-apple-resource-chain-ownership.md`; the lower-level macOS GL
-target creation helper remains the only place that binds the IOSurface-backed
-storage to the private GL texture/FBO.
+The lower-level macOS GL target creation helper remains the only place that
+binds the IOSurface-backed storage to the private GL texture/FBO.

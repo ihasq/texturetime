@@ -264,8 +264,23 @@ It does not expose any wgpu, GL, Metal, or IOSurface handles publicly.
 Construction success would mean the private resource chain is ready for a
 future private frame pipeline. It is still not a public SharedTexture API.
 
-Phase 24 fixes the state model, readiness model, config, outcome, failure
-semantics, and guardrails. Returning a single owned target aggregate is
-ADR-deferred in `docs/adr/0008-apple-resource-chain-ownership.md` because the
-current GL target borrows the private wgpu allocation, and constructing an
-all-in-one owner would otherwise require a self-referential shape.
+Phase 24 fixed the state model, readiness model, config, outcome, failure
+semantics, and guardrails. Phase 25 resolves the ownership model described in
+`docs/adr/0008-apple-resource-chain-ownership.md`.
+
+## Phase 25 Owned Apple Resource Chain
+
+Phase 25 resolves the Apple resource-chain ownership issue by making the GL
+target own the private wgpu/Metal/IOSurface backing chain.
+
+This removes the self-referential construction blocker without unsafe lifetime
+extension.
+
+The private construction pipeline can now return an owning
+`AppleGlWriteTargetAllocation`. That target keeps the backing private
+`wgpu::Texture`, Metal texture, and IOSurface alive for as long as the GL target
+exists. Read leases borrow the owning GL target, and sampled binding packages
+keep those leases alive.
+
+This is still backend-private plumbing. It does not render a frame, acquire or
+present a surface, or expose any wgpu, GL, Metal, or IOSurface handles publicly.

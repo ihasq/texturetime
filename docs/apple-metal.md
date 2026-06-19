@@ -104,14 +104,14 @@ accessors.
 
 Phase 24 adds the private Apple resource construction state model and
 orchestration boundary described in [apple-wgpu-wrap.md](apple-wgpu-wrap.md).
-The individual IOSurface, Metal texture, initialization, wgpu wrapping, and
-macOS GL target helpers already exist. Returning a single all-in-one
-constructed target aggregate is ADR-deferred until the Apple resource chain has
-a non-self-referential ownership model.
+Phase 25 resolves the Apple resource-chain ownership model by making the
+private GL target own the backing wgpu/Metal/IOSurface chain, so the
+construction pipeline can return an owning private target without unsafe
+lifetime extension.
 
 Construction step state:
 
-1. Private Apple resource construction pipeline - implemented internally as state/contract, with the all-in-one returned aggregate ADR-deferred
+1. Private Apple resource construction pipeline - implemented internally
    1.1 Allocate IOSurface - implemented internally
    1.2 Create Metal texture from IOSurface - implemented internally
    1.3 Validate wgpu wrapping preflight - implemented internally

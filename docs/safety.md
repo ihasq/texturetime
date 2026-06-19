@@ -272,3 +272,13 @@ The construction pipeline must not use unsafe lifetime extension to return a
 resource chain.
 If the ownership graph cannot be represented safely, the phase must stop and
 document an ADR.
+
+## ownership-chain invariant
+
+The macOS Apple GL target owns the backing wgpu/Metal/IOSurface chain.
+Read leases borrow the owning GL target.
+No self-referential owner/borrower aggregate is allowed.
+
+During target drop, GL framebuffer and texture objects are deleted while the
+backing IOSurface/Metal/wgpu chain is still alive. The backing resources then
+drop normally through ordinary Rust ownership.

@@ -4218,7 +4218,7 @@ mod tests {
         let unavailable = TextureTimeError::ResourceConstructionUnavailable {
             backend: BackendKind::Metal,
             platform: PlatformKind::MacOS,
-            reason: "safe ownership model is ADR-deferred",
+            reason: "construction preflight failed",
         };
         let failed = TextureTimeError::ResourceConstructionFailed {
             backend: BackendKind::Metal,
@@ -4232,7 +4232,9 @@ mod tests {
         assert!(unavailable
             .to_string()
             .contains("resource construction unavailable"));
-        assert!(unavailable.to_string().contains("ADR-deferred"));
+        assert!(unavailable
+            .to_string()
+            .contains("construction preflight failed"));
         assert!(failed.to_string().contains("WrapForWgpu"));
         assert!(failed.to_string().contains("wgpu wrap preflight failed"));
         assert!(invalid.to_string().contains("resource construction config"));

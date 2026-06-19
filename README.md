@@ -64,6 +64,8 @@ Apple GL write target planning and private macOS target creation are documented 
 The macOS Apple path currently has private internal construction and
 frame/present plumbing, but the public `SharedTexture` API is still not
 implemented; this is not public API yet.
+The private macOS Apple construction path now has a sound internal ownership
+model, but the public `SharedTexture` API is still not implemented.
 Phase 3 defines the boundaries and probes needed before backend-specific
 resource sharing can be implemented.
 
