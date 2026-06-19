@@ -13,6 +13,12 @@ It still does not call create_texture_from_hal.
 It still does not create a GL write target.
 It still does not implement per-frame GPU synchronization.
 
+Phase 12 wraps the initialized IOSurface-backed Metal texture as a private
+wgpu::Texture.
+It still does not create a GL write target.
+It still does not implement per-frame GL/wgpu GPU synchronization.
+It still does not expose a public SharedTexture.
+
 Required proof:
 
 1. The MTLTexture was created from the texturetime-owned IOSurface.
@@ -49,3 +55,28 @@ readback fallback and must not become a per-frame synchronization path.
 Wrap-ready is not SharedTexture-ready. `WgpuWrapReadiness::Ready` only means a
 later phase may attempt wgpu wrapping preflight; it does not mean GL wrapping,
 per-frame GPU synchronization, or public `SharedTexture` construction exists.
+
+## Phase 12 Private Wrapping
+
+Phase 12 performs private Apple backend wrapping only after
+`WgpuWrapReadiness::Ready` has been confirmed. The backend creates a
+wgpu-hal Metal texture wrapper from the retained IOSurface-backed MTLTexture,
+then calls `wgpu::Device::create_texture_from_hal` inside the private Apple
+backend wrapping function.
+
+The public wgpu descriptor is still produced from `Wgpu29TextureDescriptorPlan`
+and remains sample-only with `TEXTURE_BINDING`. Internal Metal render-target
+usage exists only for the Phase 11 initialization clear.
+
+Safety proof checklist before `create_texture_from_hal`:
+
+- the Metal texture was created from the texturetime-owned IOSurface
+- the Metal texture was created from the same internal Metal device as the supplied wgpu::Device
+- descriptor consistency was validated against the wgpu TextureDescriptor
+- the texture contents were initialized by the Phase 11 Metal render pass clear
+- the IOSurface and MTLTexture are retained by backend-private allocation wrappers
+- the backend-private Metal allocation is stored inside the backend-private wgpu wrapper so it outlives the wgpu::Texture
+- CPU fallback is not used
+
+`WrappedForWgpu` is not `Ready`. Phase 12 still lacks the GL write target and
+the per-frame GPU synchronization needed for a usable cross-API shared texture.

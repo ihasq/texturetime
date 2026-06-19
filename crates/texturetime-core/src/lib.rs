@@ -729,6 +729,12 @@ pub enum TextureTimeError {
         resource: &'static str,
         reason: &'static str,
     },
+    /// A backend-native resource could not be wrapped as a wgpu-hal texture.
+    HalTextureWrapFailed {
+        backend: BackendKind,
+        resource: &'static str,
+        reason: &'static str,
+    },
     /// A backend-native initialization command failed.
     NativeInitializationFailed {
         backend: BackendKind,
@@ -832,6 +838,16 @@ impl fmt::Display for TextureTimeError {
                 write!(
                     f,
                     "native wrap failed for {resource} on backend {backend:?}: {reason}"
+                )
+            }
+            Self::HalTextureWrapFailed {
+                backend,
+                resource,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "HAL texture wrap failed for {resource} on backend {backend:?}: {reason}"
                 )
             }
             Self::NativeInitializationFailed {
@@ -1273,6 +1289,21 @@ mod tests {
         let message = error.to_string();
 
         assert!(message.contains("native wrap failed"));
+        assert!(message.contains("Metal"));
+        assert!(message.contains("MTLTexture"));
+    }
+
+    #[test]
+    fn hal_texture_wrap_error_display_is_backend_neutral() {
+        let error = TextureTimeError::HalTextureWrapFailed {
+            backend: BackendKind::Metal,
+            resource: "MTLTexture",
+            reason: "wgpu-hal Metal texture construction failed",
+        };
+
+        let message = error.to_string();
+
+        assert!(message.contains("HAL texture wrap failed"));
         assert!(message.contains("Metal"));
         assert!(message.contains("MTLTexture"));
     }

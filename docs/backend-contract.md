@@ -38,6 +38,12 @@ wgpu descriptor exposes that usage.
 Initialization is separate from per-frame synchronization.
 A one-time initialization wait is allowed only to establish initial contents.
 
+Backend-private wgpu wrapping may create a wgpu::Texture only after the backend
+has proven device identity, descriptor consistency, initialization, ownership,
+and lifetime invariants.
+The resulting wrapper must remain private until the backend-neutral
+SharedTexture abstraction is complete.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

@@ -35,14 +35,18 @@ Phase 11 initializes the IOSurface-backed Metal texture internally with a
 one-time Metal render pass clear. It still does not create wgpu::Texture, GL
 targets, or per-frame GPU synchronization.
 
+Phase 12 wraps the initialized IOSurface-backed Metal texture as a private
+wgpu::Texture. It still does not create a GL write target, does not implement
+per-frame GPU synchronization, and does not expose a public SharedTexture.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
 2. Create Metal texture from IOSurface - implemented internally
 3. Validate wgpu wrapping preflight - implemented internally
 4. Initialize GPU resource contents - implemented internally via Metal render pass clear
-5. Create wgpu-hal Metal texture wrapper - future
-6. Wrap with wgpu::Texture - future
+5. Create wgpu-hal Metal texture wrapper - implemented internally
+6. Wrap with wgpu::Texture - implemented internally
 7. Create GL write target - future
 8. Establish GPU synchronization - future
 
@@ -57,6 +61,5 @@ cargo test -p texturetime-wgpu29 --target x86_64-apple-darwin -- --ignored
 - Exact IOSurface allocation keys and pixel format values
 - Whether GL wrapping will come from surfman-provided IOSurface or texturetime-owned IOSurface
 - Whether Metal synchronization needs explicit command-buffer boundaries or additional fences
-- Exact wgpu-hal Metal texture wrapper API for wgpu 29
 - Long-term stability of wgpu-hal Metal device access for creating the intermediate MTLTexture
 - Whether a small ADR-backed bridge to the metal crate will be required in later wrapping phases

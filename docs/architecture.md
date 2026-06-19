@@ -292,3 +292,31 @@ ResourceInitialization = Initialized
 
 The temporary Metal command objects are not stored. This initialization step is
 not per-frame synchronization and does not create wgpu::Texture or GL objects.
+
+## Phase 12 Apple private wgpu wrapping flow
+
+```text
+private AppleMetalTextureAllocation = Initialized
+  |
+  v
+validate WgpuWrapReadiness::Ready
+  |
+  v
+create private wgpu-hal Metal texture wrapper
+  |
+  v
+create private wgpu::Texture via create_texture_from_hal
+  |
+  v
+private AppleWgpuTextureAllocation = WrappedForWgpu
+  |
+  v
+NotImplemented for GL wrapping, per-frame GPU synchronization, and public SharedTexture construction
+```
+
+AppleWgpuTextureAllocation is backend-private. It keeps the Metal/IOSurface
+allocation alive longer than the private wgpu::Texture wrapper and does not
+expose wgpu::Texture or Apple native handles through the public API.
+
+WrappedForWgpu is not Ready. The resource still needs a GL write target and
+cross-API GPU synchronization before it can become a usable SharedTexture.

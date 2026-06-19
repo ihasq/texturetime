@@ -120,3 +120,14 @@ Creating IOSurface or MTLTexture objects is not sufficient.
 The initialization clear is a backend-private GPU write.
 It does not expose render-target usage through the public wgpu texture
 descriptor.
+
+## wgpu HAL wrapping invariant
+
+The only permitted create_texture_from_hal call is inside the Apple backend
+private wrapping function.
+It must be preceded by device identity confirmation, descriptor consistency
+validation, resource initialization, and lifetime ownership checks.
+
+WrappedForWgpu is not equivalent to Ready.
+The resource is not a usable cross-API shared texture until GL wrapping and GPU
+synchronization are implemented.
