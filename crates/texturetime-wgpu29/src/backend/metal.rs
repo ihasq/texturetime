@@ -1,5 +1,7 @@
 //! Private Metal / IOSurface construction boundary.
 
+use core::fmt;
+
 use texturetime_core::{
     plan_synchronization, BackendKind, InteropPath, PlatformKind, ResourceLifecycle,
     ResourceOwnership, TextureTimeError, TextureTimeFormat,
@@ -15,8 +17,62 @@ pub(crate) struct PlannedMetalIoSurface;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple {
-    //! Apple framework imports for future construction steps stay behind this
-    //! target gate.
+    //! Apple framework imports for IOSurface allocation stay behind this target
+    //! gate.
+
+    use objc2::{rc::Retained, runtime::AnyObject, AnyThread};
+    use objc2_foundation::{NSDictionary, NSNumber};
+    use objc2_io_surface::{
+        IOSurface, IOSurfacePropertyKey, IOSurfacePropertyKeyBytesPerElement,
+        IOSurfacePropertyKeyBytesPerRow, IOSurfacePropertyKeyHeight,
+        IOSurfacePropertyKeyPixelFormat, IOSurfacePropertyKeyWidth,
+    };
+    use texturetime_core::{BackendKind, TextureTimeError};
+
+    use super::{plan_iosurface_properties, AppleMetalIoSurfaceDescriptor};
+
+    pub(super) type RetainedIoSurface = Retained<IOSurface>;
+    type IoSurfaceProperties = NSDictionary<IOSurfacePropertyKey, AnyObject>;
+
+    pub(super) fn build_iosurface_properties(
+        desc: &AppleMetalIoSurfaceDescriptor,
+    ) -> Result<Retained<IoSurfaceProperties>, TextureTimeError> {
+        let plan = plan_iosurface_properties(desc)?;
+
+        // SAFETY: These are immutable property-key symbols exported by the
+        // IOSurface framework. The references are used only while constructing
+        // an NSDictionary that retains/copies its inputs.
+        let keys = unsafe {
+            [
+                IOSurfacePropertyKeyWidth,
+                IOSurfacePropertyKeyHeight,
+                IOSurfacePropertyKeyBytesPerElement,
+                IOSurfacePropertyKeyBytesPerRow,
+                IOSurfacePropertyKeyPixelFormat,
+            ]
+        };
+        let objects: [Retained<AnyObject>; 5] = [
+            NSNumber::new_u32(plan.width).into(),
+            NSNumber::new_u32(plan.height).into(),
+            NSNumber::new_usize(plan.bytes_per_element).into(),
+            NSNumber::new_usize(plan.bytes_per_row).into(),
+            NSNumber::new_u32(plan.pixel_format.as_ostype()).into(),
+        ];
+
+        Ok(NSDictionary::from_retained_objects(&keys, &objects))
+    }
+
+    pub(super) fn allocate_iosurface(
+        properties: &IoSurfaceProperties,
+    ) -> Result<RetainedIoSurface, TextureTimeError> {
+        IOSurface::initWithProperties(IOSurface::alloc(), properties).ok_or(
+            TextureTimeError::NativeAllocationFailed {
+                backend: BackendKind::Metal,
+                resource: "IOSurface",
+                reason: "IOSurface allocation returned nil",
+            },
+        )
+    }
 }
 
 /// Planned Apple Metal pixel format.
@@ -40,6 +96,41 @@ pub(crate) enum AppleMetalTextureUsage {
     ShaderRead,
     #[expect(dead_code, reason = "reserved for future Apple descriptor planning")]
     RenderTarget,
+}
+
+/// Planned IOSurface pixel format code.
+///
+/// This is a planning artifact. It is converted to an Apple OSType/FourCC only
+/// inside Apple-target allocation code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum AppleIoSurfacePixelFormatCode {
+    Rgba8,
+    Bgra8,
+}
+
+impl AppleIoSurfacePixelFormatCode {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const fn as_ostype(self) -> u32 {
+        // IOSurface stores pixel formats as OSType/FourCC values. Spell the
+        // codes as ASCII bytes instead of unchecked decimal constants.
+        match self {
+            Self::Rgba8 => u32::from_be_bytes([b'R', b'G', b'B', b'A']),
+            Self::Bgra8 => u32::from_be_bytes([b'B', b'G', b'R', b'A']),
+        }
+    }
+}
+
+/// Pure plan for IOSurface creation properties.
+///
+/// This is a planning artifact. It does not own IOSurface, MTLTexture, or wgpu
+/// resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct AppleIoSurfacePropertiesPlan {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) bytes_per_element: usize,
+    pub(crate) bytes_per_row: usize,
+    pub(crate) pixel_format: AppleIoSurfacePixelFormatCode,
 }
 
 /// Pure descriptor for a future IOSurface-backed Metal texture.
@@ -79,6 +170,29 @@ pub(crate) struct AppleMetalConstructionRecipe {
     pub(crate) supports_cpu_fallback: bool,
 }
 
+/// Backend-private owner for a texturetime-owned IOSurface allocation.
+///
+/// This is not a public resource handle. It does not expose IOSurface raw
+/// handles, Metal textures, GL targets, or wgpu resources.
+#[allow(dead_code)]
+pub(crate) struct AppleIoSurfaceAllocation {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    _surface: apple::RetainedIoSurface,
+    descriptor: AppleMetalIoSurfaceDescriptor,
+    lifecycle: ResourceLifecycle,
+    ownership: ResourceOwnership,
+}
+
+impl fmt::Debug for AppleIoSurfaceAllocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppleIoSurfaceAllocation")
+            .field("descriptor", &self.descriptor)
+            .field("lifecycle", &self.lifecycle)
+            .field("ownership", &self.ownership)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MetalDriver {
     _planned: PlannedMetalIoSurface,
@@ -98,6 +212,15 @@ pub(crate) fn map_apple_pixel_format(format: TextureTimeFormat) -> AppleMetalPix
     match format {
         TextureTimeFormat::Rgba8Unorm => AppleMetalPixelFormat::Rgba8Unorm,
         TextureTimeFormat::Bgra8Unorm => AppleMetalPixelFormat::Bgra8Unorm,
+    }
+}
+
+pub(crate) fn map_iosurface_pixel_format_code(
+    pixel_format: AppleMetalPixelFormat,
+) -> AppleIoSurfacePixelFormatCode {
+    match pixel_format {
+        AppleMetalPixelFormat::Rgba8Unorm => AppleIoSurfacePixelFormatCode::Rgba8,
+        AppleMetalPixelFormat::Bgra8Unorm => AppleIoSurfacePixelFormatCode::Bgra8,
     }
 }
 
@@ -185,6 +308,65 @@ pub(crate) fn plan_apple_iosurface_descriptor(
     })
 }
 
+fn validate_apple_iosurface_descriptor(
+    desc: &AppleMetalIoSurfaceDescriptor,
+) -> Result<(), TextureTimeError> {
+    if desc.width == 0 {
+        return Err(TextureTimeError::InvalidDescriptor {
+            reason: "IOSurface width must be greater than zero",
+        });
+    }
+
+    if desc.height == 0 {
+        return Err(TextureTimeError::InvalidDescriptor {
+            reason: "IOSurface height must be greater than zero",
+        });
+    }
+
+    if desc.plane != 0 {
+        return Err(TextureTimeError::InvalidDescriptor {
+            reason: "Phase 8 IOSurface allocation requires plane 0",
+        });
+    }
+
+    if desc.storage_mode != AppleMetalStorageMode::Shared {
+        return Err(TextureTimeError::InvalidDescriptor {
+            reason: "Phase 8 IOSurface allocation requires shared storage",
+        });
+    }
+
+    if desc.usage != AppleMetalTextureUsage::ShaderRead {
+        return Err(TextureTimeError::InvalidDescriptor {
+            reason: "Phase 8 IOSurface allocation only plans shader-read Metal usage",
+        });
+    }
+
+    Ok(())
+}
+
+pub(crate) fn plan_iosurface_properties(
+    desc: &AppleMetalIoSurfaceDescriptor,
+) -> Result<AppleIoSurfacePropertiesPlan, TextureTimeError> {
+    validate_apple_iosurface_descriptor(desc)?;
+
+    let width = usize::try_from(desc.width).map_err(|_| TextureTimeError::InvalidDescriptor {
+        reason: "IOSurface width does not fit usize",
+    })?;
+    let bytes_per_row = width
+        .checked_mul(4)
+        .ok_or(TextureTimeError::InvalidDescriptor {
+            reason: "IOSurface bytes_per_row overflow",
+        })?;
+
+    Ok(AppleIoSurfacePropertiesPlan {
+        width: desc.width,
+        height: desc.height,
+        bytes_per_element: 4,
+        bytes_per_row,
+        pixel_format: map_iosurface_pixel_format_code(desc.pixel_format),
+    })
+}
+
 pub(crate) fn describe_apple_metal_recipe(
     plan: &crate::Wgpu29BuildPlan,
 ) -> Result<AppleMetalConstructionRecipe, TextureTimeError> {
@@ -202,6 +384,52 @@ pub(crate) fn describe_apple_metal_recipe(
         ],
         owns_resources: false,
         supports_cpu_fallback: false,
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[allow(dead_code)]
+pub(crate) fn allocate_iosurface_for_plan(
+    plan: &crate::Wgpu29BuildPlan,
+) -> Result<AppleIoSurfaceAllocation, TextureTimeError> {
+    let recipe = describe_apple_metal_recipe(plan)?;
+    let descriptor = plan_apple_iosurface_descriptor(plan)?;
+    if recipe.descriptor != descriptor {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "Apple IOSurface recipe descriptor changed during allocation planning",
+        });
+    }
+
+    validate_apple_iosurface_descriptor(&descriptor)?;
+    let properties = apple::build_iosurface_properties(&descriptor)?;
+    let surface = apple::allocate_iosurface(&properties)?;
+
+    Ok(AppleIoSurfaceAllocation {
+        _surface: surface,
+        descriptor,
+        lifecycle: ResourceLifecycle::AllocatedNative,
+        ownership: ResourceOwnership::TextureTimeOwned,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[allow(dead_code)]
+pub(crate) fn allocate_iosurface_for_plan(
+    plan: &crate::Wgpu29BuildPlan,
+) -> Result<AppleIoSurfaceAllocation, TextureTimeError> {
+    let recipe = describe_apple_metal_recipe(plan)?;
+    let descriptor = plan_apple_iosurface_descriptor(plan)?;
+    if recipe.descriptor != descriptor {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "Apple IOSurface recipe descriptor changed during allocation planning",
+        });
+    }
+
+    validate_apple_iosurface_descriptor(&descriptor)?;
+    let _properties = plan_iosurface_properties(&descriptor)?;
+
+    Err(TextureTimeError::UnsupportedPlatform {
+        reason: "IOSurface allocation requires target_os = \"macos\" or target_os = \"ios\"",
     })
 }
 
@@ -315,6 +543,18 @@ mod tests {
     }
 
     #[test]
+    fn maps_apple_pixel_format_to_iosurface_code() {
+        assert_eq!(
+            map_iosurface_pixel_format_code(AppleMetalPixelFormat::Rgba8Unorm),
+            AppleIoSurfacePixelFormatCode::Rgba8
+        );
+        assert_eq!(
+            map_iosurface_pixel_format_code(AppleMetalPixelFormat::Bgra8Unorm),
+            AppleIoSurfacePixelFormatCode::Bgra8
+        );
+    }
+
+    #[test]
     fn metal_build_plan_produces_apple_iosurface_descriptor() {
         let plan = build_plan(
             BackendKind::Metal,
@@ -331,6 +571,48 @@ mod tests {
         assert_eq!(descriptor.storage_mode, AppleMetalStorageMode::Shared);
         assert_eq!(descriptor.usage, AppleMetalTextureUsage::ShaderRead);
         assert_eq!(descriptor.plane, 0);
+    }
+
+    #[test]
+    fn descriptor_to_iosurface_properties_plan_is_explicit() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+        let descriptor = plan_apple_iosurface_descriptor(&plan).unwrap();
+
+        let properties = plan_iosurface_properties(&descriptor).unwrap();
+
+        assert_eq!(properties.width, 64);
+        assert_eq!(properties.height, 32);
+        assert_eq!(properties.bytes_per_element, 4);
+        assert_eq!(properties.bytes_per_row, 64 * 4);
+        assert_eq!(
+            properties.pixel_format,
+            AppleIoSurfacePixelFormatCode::Rgba8
+        );
+    }
+
+    #[test]
+    fn iosurface_properties_bytes_per_row_covers_width() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::IOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Bgra8Unorm,
+        );
+        let descriptor = plan_apple_iosurface_descriptor(&plan).unwrap();
+
+        let properties = plan_iosurface_properties(&descriptor).unwrap();
+
+        assert_eq!(properties.bytes_per_element, 4);
+        assert!(properties.bytes_per_row >= descriptor.width as usize * 4);
+        assert_eq!(
+            properties.pixel_format,
+            AppleIoSurfacePixelFormatCode::Bgra8
+        );
     }
 
     #[test]
@@ -398,6 +680,23 @@ mod tests {
     }
 
     #[test]
+    fn allocation_recipe_still_starts_with_iosurface_allocation() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        let recipe = describe_apple_metal_recipe(&plan).unwrap();
+
+        assert_eq!(
+            recipe.steps.first(),
+            Some(&AppleMetalConstructionStep::AllocateIoSurface)
+        );
+    }
+
+    #[test]
     fn recipe_is_planning_only_and_preserves_no_cpu_fallback() {
         let plan = build_plan(
             BackendKind::Metal,
@@ -414,6 +713,63 @@ mod tests {
         );
         assert!(!recipe.owns_resources);
         assert!(!recipe.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn non_metal_plan_is_rejected_before_allocation() {
+        let plan = build_plan(
+            BackendKind::Vulkan,
+            PlatformKind::Linux,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        let error = describe_apple_metal_recipe(&plan).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::BackendMismatch {
+                expected: BackendKind::Metal,
+                actual: BackendKind::Vulkan
+            }
+        ));
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[test]
+    fn non_apple_iosurface_allocation_stub_returns_unsupported_platform() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Rgba8Unorm,
+        );
+
+        let error = allocate_iosurface_for_plan(&plan).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::UnsupportedPlatform { .. }
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    #[ignore = "requires Apple IOSurface runtime"]
+    fn allocates_iosurface_for_valid_metal_plan() {
+        let plan = build_plan(
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            InteropPath::MetalIoSurface,
+            TextureTimeFormat::Bgra8Unorm,
+        );
+
+        let allocation = allocate_iosurface_for_plan(&plan).unwrap();
+
+        assert_eq!(allocation.lifecycle, ResourceLifecycle::AllocatedNative);
+        assert_eq!(allocation.ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(allocation.descriptor.width, 64);
+        assert_eq!(allocation.descriptor.height, 32);
     }
 
     #[test]
@@ -448,5 +804,30 @@ mod tests {
         assert!(!manifest
             .lines()
             .any(|line| line.trim_start().starts_with("metal =")));
+    }
+
+    #[test]
+    fn public_api_does_not_expose_apple_raw_handles() {
+        let crate_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+        let facade_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../texturetime/src/lib.rs");
+        let public_sources = [
+            std::fs::read_to_string(crate_root).unwrap(),
+            std::fs::read_to_string(facade_root).unwrap(),
+        ];
+
+        for source in public_sources {
+            for forbidden in [
+                "IOSurfaceRef",
+                "IOSurfaceID",
+                "CFTypeRef",
+                "CFDictionaryRef",
+                "MTLTexture",
+                "MTLDevice",
+                "mach_port_t",
+                "raw_iosurface",
+            ] {
+                assert!(!source.contains(forbidden));
+            }
+        }
     }
 }

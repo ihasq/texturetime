@@ -578,6 +578,12 @@ pub enum TextureTimeError {
     },
     /// The resource or access tracker has been poisoned.
     ResourcePoisoned { reason: &'static str },
+    /// A backend-native allocation failed before any public wrapper was built.
+    NativeAllocationFailed {
+        backend: BackendKind,
+        resource: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for TextureTimeError {
@@ -634,6 +640,16 @@ impl fmt::Display for TextureTimeError {
             }
             Self::ResourcePoisoned { reason } => {
                 write!(f, "resource poisoned: {reason}")
+            }
+            Self::NativeAllocationFailed {
+                backend,
+                resource,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "native allocation failed for {resource} on backend {backend:?}: {reason}"
+                )
             }
         }
     }
@@ -950,6 +966,21 @@ mod tests {
 
         assert!(conflict.to_string().contains("access conflict"));
         assert!(poisoned.to_string().contains("test poison"));
+    }
+
+    #[test]
+    fn native_allocation_error_display_is_backend_neutral() {
+        let error = TextureTimeError::NativeAllocationFailed {
+            backend: BackendKind::Metal,
+            resource: "IOSurface",
+            reason: "allocation returned nil",
+        };
+
+        let message = error.to_string();
+
+        assert!(message.contains("native allocation failed"));
+        assert!(message.contains("Metal"));
+        assert!(message.contains("IOSurface"));
     }
 
     #[test]

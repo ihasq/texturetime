@@ -80,3 +80,10 @@ It is safe to call during capability probing and dry-run planning.
 - The wgpu TextureDescriptor must match the Metal texture descriptor.
 - The GL write target must refer to the same IOSurface-backed storage.
 - CPU-side AccessTracker is not a replacement for GPU synchronization.
+
+IOSurface allocation invariant:
+A texturetime-owned IOSurface must be retained by the backend allocation wrapper
+and must outlive any future Metal, GL, or wgpu wrapper derived from it.
+
+Allocating IOSurface does not make the texture usable by wgpu or GL.
+It only advances the lifecycle from Planned to AllocatedNative.

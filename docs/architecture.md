@@ -191,6 +191,32 @@ NotImplemented for IOSurface allocation, Metal texture creation, GL wrapping,
 and wgpu wrapping
 ```
 
-The Apple recipe is scaffolded and planned only.
+The Phase 7 Apple recipe is scaffolded and planned only.
 It does not allocate IOSurfaces, create MTLTextures, call GL APIs, or wrap
-textures with wgpu.
+textures with wgpu. Phase 8 allocation happens through a separate
+backend-private owner.
+
+## Phase 8 Apple IOSurface allocation flow
+
+```text
+Wgpu29BuildPlan
+  |
+  v
+AppleMetalConstructionRecipe
+  |
+  v
+AppleMetalIoSurfaceDescriptor
+  |
+  v
+IOSurface creation properties
+  |
+  v
+private AppleIoSurfaceAllocation
+  |
+  v
+NotImplemented for Metal texture creation, GL wrapping, wgpu wrapping, and GPU synchronization
+```
+
+AppleIoSurfaceAllocation is a backend-private owner for the allocated
+IOSurface. It is not exposed through the public API and is not a usable
+SharedTexture.

@@ -8,20 +8,33 @@ Apple / Metal / IOSurface backend plan:
 - GL wrapping is a separate future lifecycle step.
 - wgpu wrapping is a separate future lifecycle step.
 - No CPU fallback is allowed.
-- Phase 7 does not allocate IOSurfaces or create MTLTextures.
+- Phase 8 allocates IOSurface only, inside the private backend module.
 
 Phase 7 provides a private descriptor and construction recipe only. The recipe
 is not a resource, does not own IOSurface or MTLTexture objects, and does not
 prove runtime extension availability.
 
-Construction steps:
+Phase 8 adds a crate-private texturetime-owned IOSurface allocation wrapper.
+It does not create MTLTexture.
+It does not wrap the resource with wgpu.
+It does not create a GL write target.
+It does not establish GPU synchronization.
+The allocated IOSurface remains a private backend implementation detail.
 
-1. Allocate IOSurface
-2. Create Metal texture from IOSurface
-3. Create wgpu-hal Metal texture wrapper
-4. Wrap with wgpu::Texture
-5. Create GL write target
-6. Establish GPU synchronization
+Construction step state:
+
+1. Allocate IOSurface - implemented internally
+2. Create Metal texture from IOSurface - future
+3. Create wgpu-hal Metal texture wrapper - future
+4. Wrap with wgpu::Texture - future
+5. Create GL write target - future
+6. Establish GPU synchronization - future
+
+On Apple hosts, the ignored allocation smoke test can be run manually:
+
+```bash
+cargo test -p texturetime-wgpu29 --target x86_64-apple-darwin -- --ignored
+```
 
 ## Open questions
 

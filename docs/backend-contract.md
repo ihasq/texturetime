@@ -18,6 +18,10 @@ NativeConstructionPlan is crate-private. Public callers may only inspect
 NativeConstructionPlanDescription, which is a dry-run description and not a
 resource.
 
+Native allocation may happen in backend-private modules only.
+Allocated native resources must not cross the public API boundary.
+Backend-private allocation is not equivalent to SharedTexture construction.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 
