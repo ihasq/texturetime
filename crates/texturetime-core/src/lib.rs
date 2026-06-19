@@ -426,6 +426,113 @@ impl WgpuReadLeaseReadinessReport {
     }
 }
 
+/// Whether a backend-private sampled binding package can be created.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuSampledBindingReadiness {
+    /// All preflight requirements for private sampled binding have been
+    /// satisfied.
+    Ready,
+    /// One or more sampled binding requirements are not yet satisfied.
+    NotReady,
+}
+
+/// Backend-neutral report for private sampled binding package preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuSampledBindingReadinessReport {
+    /// Overall readiness after evaluating all sampled binding inputs.
+    pub readiness: WgpuSampledBindingReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Current backend resource lifecycle.
+    pub lifecycle: ResourceLifecycle,
+    /// Current resource ownership.
+    pub ownership: ResourceOwnership,
+    /// Current resource contents initialization state.
+    pub initialization: ResourceInitialization,
+    /// Current CPU-side access state before lease creation.
+    pub access_state: AccessState,
+    /// Current cross-API synchronization state.
+    pub sync_state: CrossApiSyncState,
+    /// Whether private wgpu read lease preflight is ready.
+    pub read_lease_ready: bool,
+    /// Whether the private wgpu texture can be used as a binding.
+    pub texture_usage_allows_binding: bool,
+    /// Whether the private sampler plan is available.
+    pub sampler_planned: bool,
+    /// Whether the private bind group layout plan is available.
+    pub bind_group_layout_planned: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuSampledBindingReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: WgpuSampledBindingReadiness,
+        backend: BackendKind,
+        lifecycle: ResourceLifecycle,
+        ownership: ResourceOwnership,
+        initialization: ResourceInitialization,
+        access_state: AccessState,
+        sync_state: CrossApiSyncState,
+        read_lease_ready: bool,
+        texture_usage_allows_binding: bool,
+        sampler_planned: bool,
+        bind_group_layout_planned: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            lifecycle,
+            ownership,
+            initialization,
+            access_state,
+            sync_state,
+            read_lease_ready,
+            texture_usage_allows_binding,
+            sampler_planned,
+            bind_group_layout_planned,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Filter mode used by backend-private wgpu sampler plans.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuSamplerFilter {
+    /// Nearest-neighbor filtering.
+    Nearest,
+    /// Linear filtering.
+    Linear,
+}
+
+/// Backend-neutral private sampler plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgpuSamplerPlan {
+    /// Magnification filter.
+    pub mag_filter: WgpuSamplerFilter,
+    /// Minification filter.
+    pub min_filter: WgpuSamplerFilter,
+}
+
+impl WgpuSamplerPlan {
+    /// Conservative Phase 18 nearest-neighbor sampler plan.
+    pub const NEAREST: Self = Self {
+        mag_filter: WgpuSamplerFilter::Nearest,
+        min_filter: WgpuSamplerFilter::Nearest,
+    };
+}
+
+impl Default for WgpuSamplerPlan {
+    fn default() -> Self {
+        Self::NEAREST
+    }
+}
+
 /// Cross-API visibility state after backend-private operations.
 ///
 /// This is not GPU synchronization. It records when a future backend
@@ -608,6 +715,31 @@ impl WgpuReadLeaseOutcome {
         Self {
             access_state_during_lease: AccessState::WgpuReading,
             sync_state: CrossApiSyncState::Clean,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of backend-private sampled binding package creation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgpuSampledBindingOutcome {
+    /// CPU-side access state while the package is alive.
+    pub access_state_during_binding: AccessState,
+    /// Cross-API synchronization state during the package lifetime.
+    pub sync_state: CrossApiSyncState,
+    /// Sampler magnification filter used by the private package.
+    pub sampler_filter: WgpuSamplerFilter,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuSampledBindingOutcome {
+    /// Successful Phase 18 nearest-sampled package outcome.
+    pub const fn private_clean_nearest_sampled_binding() -> Self {
+        Self {
+            access_state_during_binding: AccessState::WgpuReading,
+            sync_state: CrossApiSyncState::Clean,
+            sampler_filter: WgpuSamplerFilter::Nearest,
             supports_cpu_fallback: false,
         }
     }
@@ -1151,6 +1283,24 @@ pub enum TextureTimeError {
         backend: BackendKind,
         reason: &'static str,
     },
+    /// Backend-private sampled binding package cannot be created.
+    WgpuSampledBindingUnavailable {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Backend-private sampled binding was requested in an invalid state.
+    InvalidWgpuSampledBindingState {
+        backend: BackendKind,
+        lifecycle: ResourceLifecycle,
+        initialization: ResourceInitialization,
+        sync_state: CrossApiSyncState,
+    },
+    /// Backend-private bind group package creation failed.
+    WgpuBindGroupCreationFailed {
+        backend: BackendKind,
+        resource: &'static str,
+        reason: &'static str,
+    },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -1382,6 +1532,33 @@ impl fmt::Display for TextureTimeError {
                     "wgpu texture view creation failed for backend {backend:?}: {reason}"
                 )
             }
+            Self::WgpuSampledBindingUnavailable { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu sampled binding unavailable for backend {backend:?}: {reason}"
+                )
+            }
+            Self::InvalidWgpuSampledBindingState {
+                backend,
+                lifecycle,
+                initialization,
+                sync_state,
+            } => {
+                write!(
+                    f,
+                    "invalid wgpu sampled binding state for backend {backend:?}: lifecycle {lifecycle:?}, initialization {initialization:?}, sync state {sync_state:?}"
+                )
+            }
+            Self::WgpuBindGroupCreationFailed {
+                backend,
+                resource,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "wgpu bind group package creation failed for {resource} on backend {backend:?}: {reason}"
+                )
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -1526,6 +1703,48 @@ mod tests {
 
         assert_eq!(outcome.access_state_during_lease, AccessState::WgpuReading);
         assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn sampled_binding_readiness_report_does_not_enable_cpu_fallback() {
+        let report = WgpuSampledBindingReadinessReport::new(
+            WgpuSampledBindingReadiness::Ready,
+            BackendKind::Metal,
+            ResourceLifecycle::WrappedForGl,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+            AccessState::Idle,
+            CrossApiSyncState::Clean,
+            true,
+            true,
+            true,
+            true,
+        );
+
+        assert_eq!(report.readiness, WgpuSampledBindingReadiness::Ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn default_sampler_plan_uses_nearest_filters() {
+        let plan = WgpuSamplerPlan::default();
+
+        assert_eq!(plan.mag_filter, WgpuSamplerFilter::Nearest);
+        assert_eq!(plan.min_filter, WgpuSamplerFilter::Nearest);
+        assert_eq!(plan, WgpuSamplerPlan::NEAREST);
+    }
+
+    #[test]
+    fn sampled_binding_outcome_marks_wgpu_reading_without_cpu_fallback() {
+        let outcome = WgpuSampledBindingOutcome::private_clean_nearest_sampled_binding();
+
+        assert_eq!(
+            outcome.access_state_during_binding,
+            AccessState::WgpuReading
+        );
+        assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.sampler_filter, WgpuSamplerFilter::Nearest);
         assert!(!outcome.supports_cpu_fallback);
     }
 
@@ -2113,6 +2332,31 @@ mod tests {
         assert!(invalid_state.to_string().contains("WrappedForGl"));
         assert!(invalid_state.to_string().contains("GlWritePendingWgpuSync"));
         assert!(view_failed.to_string().contains("texture view"));
+    }
+
+    #[test]
+    fn sampled_binding_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::WgpuSampledBindingUnavailable {
+            backend: BackendKind::Metal,
+            reason: "read lease is not ready",
+        };
+        let invalid_state = TextureTimeError::InvalidWgpuSampledBindingState {
+            backend: BackendKind::Metal,
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::GlWritePendingWgpuSync,
+        };
+        let creation = TextureTimeError::WgpuBindGroupCreationFailed {
+            backend: BackendKind::Metal,
+            resource: "BindGroup",
+            reason: "bind group descriptor validation failed",
+        };
+
+        assert!(unavailable.to_string().contains("sampled binding"));
+        assert!(unavailable.to_string().contains("read lease"));
+        assert!(invalid_state.to_string().contains("WrappedForGl"));
+        assert!(invalid_state.to_string().contains("GlWritePendingWgpuSync"));
+        assert!(creation.to_string().contains("BindGroup"));
     }
 
     #[test]

@@ -10,7 +10,8 @@ use texturetime_core::{
     GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
     PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
     TextureTimeFormat, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness, WgpuReadLeaseReadinessReport,
-    WgpuReadPermit,
+    WgpuReadPermit, WgpuSampledBindingOutcome, WgpuSampledBindingReadiness,
+    WgpuSampledBindingReadinessReport, WgpuSamplerFilter, WgpuSamplerPlan,
 };
 
 use super::metal::AppleWgpuTextureInspection;
@@ -169,6 +170,43 @@ impl AppleWgpuReadLeaseState {
             sync_state: CrossApiSyncState::Clean,
             descriptor_matches: true,
             texture_usage_allows_binding: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleWgpuSampledBindingState {
+    read_lease: AppleWgpuReadLeaseState,
+    read_lease_ready: bool,
+    sampler_planned: bool,
+    bind_group_layout_planned: bool,
+}
+
+impl AppleWgpuSampledBindingState {
+    fn ready() -> Self {
+        Self {
+            read_lease: AppleWgpuReadLeaseState::ready(),
+            read_lease_ready: true,
+            sampler_planned: true,
+            bind_group_layout_planned: true,
+        }
+    }
+}
+
+/// Fixed Phase 18 private sampled bind group layout plan.
+///
+/// This is a planning artifact. It does not own a bind group layout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Wgpu29SampledBindGroupLayoutPlan {
+    pub(crate) texture_binding: u32,
+    pub(crate) sampler_binding: u32,
+}
+
+impl Default for Wgpu29SampledBindGroupLayoutPlan {
+    fn default() -> Self {
+        Self {
+            texture_binding: 0,
+            sampler_binding: 1,
         }
     }
 }
@@ -361,6 +399,121 @@ const fn successful_wgpu_read_lease_outcome() -> WgpuReadLeaseOutcome {
     WgpuReadLeaseOutcome::private_clean_wgpu_read()
 }
 
+fn evaluate_apple_wgpu_sampled_binding_readiness_from_state(
+    state: AppleWgpuSampledBindingState,
+) -> WgpuSampledBindingReadinessReport {
+    let ready = state.read_lease_ready
+        && state.sampler_planned
+        && state.bind_group_layout_planned
+        && evaluate_apple_wgpu_read_lease_readiness_from_state(state.read_lease).readiness
+            == WgpuReadLeaseReadiness::Ready;
+    let readiness = if ready {
+        WgpuSampledBindingReadiness::Ready
+    } else {
+        WgpuSampledBindingReadiness::NotReady
+    };
+
+    WgpuSampledBindingReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        state.read_lease.target_lifecycle,
+        state.read_lease.ownership,
+        state.read_lease.initialization,
+        state.read_lease.access_state,
+        state.read_lease.sync_state,
+        state.read_lease_ready,
+        state.read_lease.texture_usage_allows_binding,
+        state.sampler_planned,
+        state.bind_group_layout_planned,
+    )
+}
+
+fn validate_apple_wgpu_sampled_binding_preconditions(
+    state: AppleWgpuSampledBindingState,
+) -> Result<(), TextureTimeError> {
+    validate_apple_wgpu_read_lease_preconditions(state.read_lease)?;
+
+    if !state.read_lease_ready {
+        return Err(TextureTimeError::WgpuSampledBindingUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private sampled binding requires a ready wgpu read lease",
+        });
+    }
+
+    if !state.sampler_planned {
+        return Err(TextureTimeError::WgpuSampledBindingUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private sampled binding requires a sampler plan",
+        });
+    }
+
+    if !state.bind_group_layout_planned {
+        return Err(TextureTimeError::WgpuSampledBindingUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private sampled binding requires a bind group layout plan",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_apple_wgpu_sampled_binding_readiness_report(
+    report: &WgpuSampledBindingReadinessReport,
+) -> Result<(), TextureTimeError> {
+    if report.readiness != WgpuSampledBindingReadiness::Ready {
+        if report.sync_state != CrossApiSyncState::Clean
+            || report.lifecycle != ResourceLifecycle::WrappedForGl
+            || report.initialization != ResourceInitialization::Initialized
+        {
+            return Err(TextureTimeError::InvalidWgpuSampledBindingState {
+                backend: report.backend,
+                lifecycle: report.lifecycle,
+                initialization: report.initialization,
+                sync_state: report.sync_state,
+            });
+        }
+
+        if report.access_state != AccessState::Idle {
+            return Err(TextureTimeError::AccessConflict {
+                current: report.access_state,
+                requested: AccessState::WgpuReading,
+            });
+        }
+
+        return Err(TextureTimeError::WgpuSampledBindingUnavailable {
+            backend: report.backend,
+            reason: "private sampled binding requires Ready preflight",
+        });
+    }
+
+    if report.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private sampled binding must not enable CPU fallback",
+        });
+    }
+
+    Ok(())
+}
+
+const fn successful_sampled_binding_outcome(
+    sampler_plan: WgpuSamplerPlan,
+) -> WgpuSampledBindingOutcome {
+    WgpuSampledBindingOutcome {
+        access_state_during_binding: AccessState::WgpuReading,
+        sync_state: CrossApiSyncState::Clean,
+        sampler_filter: sampler_plan.mag_filter,
+        supports_cpu_fallback: false,
+    }
+}
+
+fn map_wgpu_sampler_filter(filter: WgpuSamplerFilter) -> wgpu::FilterMode {
+    match filter {
+        WgpuSamplerFilter::Nearest => wgpu::FilterMode::Nearest,
+        WgpuSamplerFilter::Linear => wgpu::FilterMode::Linear,
+        _ => wgpu::FilterMode::Nearest,
+    }
+}
+
 fn apply_successful_gl_to_wgpu_sync_state(
     state: &mut AppleGlWriteTargetState,
 ) -> CrossApiSyncOutcome {
@@ -467,6 +620,24 @@ pub(crate) struct AppleWgpuReadLease<'lease, T, V = wgpu::TextureView> {
     outcome: WgpuReadLeaseOutcome,
 }
 
+pub(crate) struct AppleWgpuSampledBindingPackage<
+    'lease,
+    T,
+    L = wgpu::BindGroupLayout,
+    S = wgpu::Sampler,
+    B = wgpu::BindGroup,
+    V = wgpu::TextureView,
+> {
+    // Drop order is declaration order: the bind group is released before the
+    // sampler/layout and before the read lease drops its TextureView and
+    // WgpuReadPermit.
+    bind_group: B,
+    sampler: S,
+    bind_group_layout: L,
+    lease: AppleWgpuReadLease<'lease, T, V>,
+    outcome: WgpuSampledBindingOutcome,
+}
+
 impl<T, V> fmt::Debug for AppleWgpuReadLease<'_, T, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AppleWgpuReadLease")
@@ -484,6 +655,39 @@ impl<'lease, T, V> AppleWgpuReadLease<'lease, T, V> {
 impl<'lease, T> AppleWgpuReadLease<'lease, T, wgpu::TextureView> {
     pub(crate) fn view(&self) -> &wgpu::TextureView {
         &self.view
+    }
+}
+
+impl<T, L, S, B, V> fmt::Debug for AppleWgpuSampledBindingPackage<'_, T, L, S, B, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppleWgpuSampledBindingPackage")
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'lease, T, L, S, B, V> AppleWgpuSampledBindingPackage<'lease, T, L, S, B, V> {
+    pub(crate) fn outcome(&self) -> WgpuSampledBindingOutcome {
+        self.outcome
+    }
+}
+
+impl<'lease, T>
+    AppleWgpuSampledBindingPackage<
+        'lease,
+        T,
+        wgpu::BindGroupLayout,
+        wgpu::Sampler,
+        wgpu::BindGroup,
+        wgpu::TextureView,
+    >
+{
+    pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
+        &self.bind_group
+    }
+
+    pub(crate) fn bind_group_layout(&self) -> &wgpu::BindGroupLayout {
+        &self.bind_group_layout
     }
 }
 
@@ -1276,6 +1480,161 @@ pub(crate) fn begin_private_wgpu_read_lease_for_macos_target<'lease, 'resource, 
     })
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn evaluate_private_sampled_binding_readiness_for_macos_target(
+    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+    _sampler_plan: WgpuSamplerPlan,
+) -> WgpuSampledBindingReadinessReport {
+    let read_lease_report =
+        evaluate_private_wgpu_read_lease_readiness_for_macos_target(target, tracker);
+    evaluate_apple_wgpu_sampled_binding_readiness_from_state(AppleWgpuSampledBindingState {
+        read_lease: target.read_lease_state(tracker.state()),
+        read_lease_ready: read_lease_report.readiness == WgpuReadLeaseReadiness::Ready,
+        sampler_planned: true,
+        bind_group_layout_planned: true,
+    })
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_private_sampled_bind_group_layout(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    plan: &Wgpu29SampledBindGroupLayoutPlan,
+) -> Result<wgpu::BindGroupLayout, TextureTimeError> {
+    if plan.texture_binding != 0 || plan.sampler_binding != 1 {
+        return Err(TextureTimeError::WgpuBindGroupCreationFailed {
+            backend: BackendKind::Metal,
+            resource: "BindGroupLayout",
+            reason:
+                "Phase 18 sampled binding layout requires texture binding 0 and sampler binding 1",
+        });
+    }
+
+    let entries = [
+        wgpu::BindGroupLayoutEntry {
+            binding: plan.texture_binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: plan.sampler_binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+    ];
+
+    Ok(adapter
+        .device()
+        .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("texturetime private sampled bind group layout"),
+            entries: &entries,
+        }))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_private_sampler(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    plan: WgpuSamplerPlan,
+) -> Result<wgpu::Sampler, TextureTimeError> {
+    Ok(adapter.device().create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("texturetime private nearest sampled sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: map_wgpu_sampler_filter(plan.mag_filter),
+        min_filter: map_wgpu_sampler_filter(plan.min_filter),
+        mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+        lod_min_clamp: 0.0,
+        lod_max_clamp: 0.0,
+        compare: None,
+        anisotropy_clamp: 1,
+        border_color: None,
+    }))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+fn create_private_sampled_bind_group(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    layout: &wgpu::BindGroupLayout,
+    sampler: &wgpu::Sampler,
+    view: &wgpu::TextureView,
+    plan: &Wgpu29SampledBindGroupLayoutPlan,
+) -> Result<wgpu::BindGroup, TextureTimeError> {
+    if plan.texture_binding != 0 || plan.sampler_binding != 1 {
+        return Err(TextureTimeError::WgpuBindGroupCreationFailed {
+            backend: BackendKind::Metal,
+            resource: "BindGroup",
+            reason: "Phase 18 sampled bind group requires texture binding 0 and sampler binding 1",
+        });
+    }
+
+    let entries = [
+        wgpu::BindGroupEntry {
+            binding: plan.texture_binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        },
+        wgpu::BindGroupEntry {
+            binding: plan.sampler_binding,
+            resource: wgpu::BindingResource::Sampler(sampler),
+        },
+    ];
+
+    Ok(adapter
+        .device()
+        .create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("texturetime private sampled bind group"),
+            layout,
+            entries: &entries,
+        }))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn create_private_sampled_binding_package_for_macos_target<'lease, 'resource, 'gl>(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    target: &'lease AppleGlWriteTargetAllocation<'resource, 'gl>,
+    tracker: &'lease AccessTracker,
+    sampler_plan: WgpuSamplerPlan,
+) -> Result<
+    AppleWgpuSampledBindingPackage<'lease, AppleGlWriteTargetAllocation<'resource, 'gl>>,
+    TextureTimeError,
+> {
+    let report =
+        evaluate_private_sampled_binding_readiness_for_macos_target(target, tracker, sampler_plan);
+    validate_apple_wgpu_sampled_binding_readiness_report(&report)?;
+    let layout_plan = Wgpu29SampledBindGroupLayoutPlan::default();
+    validate_apple_wgpu_sampled_binding_preconditions(AppleWgpuSampledBindingState {
+        read_lease: target.read_lease_state(tracker.state()),
+        read_lease_ready: report.read_lease_ready,
+        sampler_planned: report.sampler_planned,
+        bind_group_layout_planned: report.bind_group_layout_planned,
+    })?;
+
+    let lease = begin_private_wgpu_read_lease_for_macos_target(target, tracker)?;
+    let bind_group_layout = create_private_sampled_bind_group_layout(adapter, &layout_plan)?;
+    let sampler = create_private_sampler(adapter, sampler_plan)?;
+    let bind_group = create_private_sampled_bind_group(
+        adapter,
+        &bind_group_layout,
+        &sampler,
+        lease.view(),
+        &layout_plan,
+    )?;
+
+    Ok(AppleWgpuSampledBindingPackage {
+        bind_group,
+        sampler,
+        bind_group_layout,
+        lease,
+        outcome: successful_sampled_binding_outcome(sampler_plan),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1301,6 +1660,19 @@ mod tests {
             view: (),
             permit: begin_wgpu_read_lease_access(tracker).unwrap(),
             outcome: successful_wgpu_read_lease_outcome(),
+        }
+    }
+
+    fn test_sampled_binding_package<'a>(
+        target: &'a (),
+        tracker: &'a AccessTracker,
+    ) -> AppleWgpuSampledBindingPackage<'a, (), (), (), (), ()> {
+        AppleWgpuSampledBindingPackage {
+            bind_group: (),
+            sampler: (),
+            bind_group_layout: (),
+            lease: test_wgpu_read_lease(target, tracker),
+            outcome: successful_sampled_binding_outcome(WgpuSamplerPlan::default()),
         }
     }
 
@@ -1904,6 +2276,149 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn sampled_binding_readiness_is_not_ready_when_read_lease_is_not_ready() {
+        let mut state = AppleWgpuSampledBindingState::ready();
+        state.read_lease_ready = false;
+
+        let report = evaluate_apple_wgpu_sampled_binding_readiness_from_state(state);
+
+        assert_eq!(report.readiness, WgpuSampledBindingReadiness::NotReady);
+        assert!(!report.read_lease_ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn sampled_binding_readiness_is_not_ready_when_sync_is_not_clean() {
+        let mut state = AppleWgpuSampledBindingState::ready();
+        state.read_lease.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+
+        let report = evaluate_apple_wgpu_sampled_binding_readiness_from_state(state);
+
+        assert_eq!(report.readiness, WgpuSampledBindingReadiness::NotReady);
+        assert_eq!(report.sync_state, CrossApiSyncState::GlWritePendingWgpuSync);
+    }
+
+    #[test]
+    fn sampled_binding_readiness_is_ready_when_all_inputs_are_valid() {
+        let report = evaluate_apple_wgpu_sampled_binding_readiness_from_state(
+            AppleWgpuSampledBindingState::ready(),
+        );
+
+        assert_eq!(report.readiness, WgpuSampledBindingReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.lifecycle, ResourceLifecycle::WrappedForGl);
+        assert_eq!(report.ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(report.initialization, ResourceInitialization::Initialized);
+        assert_eq!(report.access_state, AccessState::Idle);
+        assert_eq!(report.sync_state, CrossApiSyncState::Clean);
+        assert!(report.read_lease_ready);
+        assert!(report.texture_usage_allows_binding);
+        assert!(report.sampler_planned);
+        assert!(report.bind_group_layout_planned);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn sampled_binding_outcome_is_wgpu_reading_clean_without_cpu_fallback() {
+        let outcome = successful_sampled_binding_outcome(WgpuSamplerPlan::default());
+
+        assert_eq!(
+            outcome.access_state_during_binding,
+            AccessState::WgpuReading
+        );
+        assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.sampler_filter, WgpuSamplerFilter::Nearest);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn sampled_binding_refuses_pending_gl_sync() {
+        let mut state = AppleWgpuSampledBindingState::ready();
+        state.read_lease.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+
+        let error = validate_apple_wgpu_sampled_binding_preconditions(state).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::WgpuReadLeaseUnavailable {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("pending GL write")
+        ));
+    }
+
+    #[test]
+    fn sampled_binding_refuses_access_tracker_conflict() {
+        let mut state = AppleWgpuSampledBindingState::ready();
+        state.read_lease.access_state = AccessState::GlWriting;
+
+        let error = validate_apple_wgpu_sampled_binding_preconditions(state).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::GlWriting,
+                requested: AccessState::WgpuReading
+            }
+        ));
+    }
+
+    #[test]
+    fn sampled_binding_package_lifetime_keeps_access_tracker_in_wgpu_reading() {
+        let tracker = AccessTracker::new();
+        let target = ();
+
+        {
+            let package = test_sampled_binding_package(&target, &tracker);
+            assert_eq!(tracker.state(), AccessState::WgpuReading);
+            assert_eq!(
+                package.outcome().access_state_during_binding,
+                AccessState::WgpuReading
+            );
+            assert_eq!(package.outcome().sync_state, CrossApiSyncState::Clean);
+        }
+
+        assert_eq!(tracker.state(), AccessState::Idle);
+    }
+
+    #[test]
+    fn gl_write_cannot_begin_while_sampled_binding_package_is_alive() {
+        let tracker = AccessTracker::new();
+        let target = ();
+        let _package = test_sampled_binding_package(&target, &tracker);
+
+        let error = tracker.begin_gl_write().unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::WgpuReading,
+                requested: AccessState::GlWriting
+            }
+        ));
+    }
+
+    #[test]
+    fn sampled_bind_group_layout_plan_uses_fixed_bindings() {
+        let plan = Wgpu29SampledBindGroupLayoutPlan::default();
+
+        assert_eq!(plan.texture_binding, 0);
+        assert_eq!(plan.sampler_binding, 1);
+    }
+
+    #[test]
+    fn sampled_sampler_filter_mapping_is_explicit() {
+        assert_eq!(
+            map_wgpu_sampler_filter(WgpuSamplerFilter::Nearest),
+            wgpu::FilterMode::Nearest
+        );
+        assert_eq!(
+            map_wgpu_sampler_filter(WgpuSamplerFilter::Linear),
+            wgpu::FilterMode::Linear
+        );
+    }
+
     #[cfg(feature = "apple-gl-gleam")]
     #[test]
     fn gl_client_wait_result_mapping_is_explicit() {
@@ -1964,6 +2479,19 @@ mod tests {
     #[test]
     fn source_guardrail_rejects_forbidden_gl_operations_outside_private_target_creation() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let bind_group_layout_token = [".create_bind", "_group_layout("].concat();
+        let sampler_token = [".create", "_sampler("].concat();
+        let bind_group_token = [".create_bind", "_group("].concat();
+        let render_pipeline_token = ["create_render", "_pipeline"].concat();
+        let pipeline_layout_token = ["create_pipeline", "_layout"].concat();
+        let shader_module_token = ["create_shader", "_module"].concat();
+        let command_encoder_token = ["create_command", "_encoder"].concat();
+        let queue_submit_token = ["Queue::", "submit"].concat();
+        let method_submit_token = [".", "submit("].concat();
+        let copy_to_buffer_token = ["copy_texture", "_to_buffer"].concat();
+        let copy_to_texture_token = ["copy_texture", "_to_texture"].concat();
+        let buffer_to_texture_copy_token = ["copy_buffer", "_to_texture"].concat();
+        let async_map_token = ["map", "_async"].concat();
         let non_gl_target_sources = [
             "src/lib.rs",
             "src/backend/mod.rs",
@@ -1989,6 +2517,19 @@ mod tests {
             ["from_gl", "_texture"].concat(),
             ["import_gl", "_texture"].concat(),
             ["pub struct ", "GlTextureId"].concat(),
+            bind_group_layout_token.clone(),
+            sampler_token.clone(),
+            bind_group_token.clone(),
+            render_pipeline_token.clone(),
+            pipeline_layout_token.clone(),
+            shader_module_token.clone(),
+            command_encoder_token.clone(),
+            queue_submit_token.clone(),
+            method_submit_token.clone(),
+            copy_to_buffer_token.clone(),
+            copy_to_texture_token.clone(),
+            buffer_to_texture_copy_token.clone(),
+            async_map_token.clone(),
         ];
 
         for relative in non_gl_target_sources {
@@ -2018,6 +2559,24 @@ mod tests {
         assert!(!apple_gl.contains(&[".finish", "("].concat()));
         assert!(!apple_gl.contains(&["gl", "Finish"].concat()));
         assert!(!apple_gl.contains(&["gl", "Flush"].concat()));
+
+        assert_eq!(apple_gl.matches(&bind_group_layout_token).count(), 1);
+        assert_eq!(apple_gl.matches(&sampler_token).count(), 1);
+        assert_eq!(apple_gl.matches(&bind_group_token).count(), 1);
+        for forbidden in [
+            render_pipeline_token,
+            pipeline_layout_token,
+            shader_module_token,
+            command_encoder_token,
+            queue_submit_token,
+            method_submit_token,
+            copy_to_buffer_token,
+            copy_to_texture_token,
+            buffer_to_texture_copy_token,
+            async_map_token,
+        ] {
+            assert!(!apple_gl.contains(&forbidden));
+        }
     }
 
     #[test]
@@ -2047,6 +2606,12 @@ mod tests {
                 "CGLContextObj".to_owned(),
                 "CFTypeRef".to_owned(),
                 "GLsync".to_owned(),
+                ["wgpu", "::TextureView"].concat(),
+                ["wgpu", "::BindGroup"].concat(),
+                ["wgpu", "::Sampler"].concat(),
+                ["pub fn ", "bind_group"].concat(),
+                ["pub fn ", "texture_view"].concat(),
+                ["pub fn ", "texture", "(&self)"].concat(),
                 "raw_iosurface".to_owned(),
                 "raw_mtl_texture".to_owned(),
                 ["pub fn ", "wgpu", "_texture"].concat(),

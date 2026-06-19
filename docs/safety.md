@@ -190,3 +190,14 @@ that owns the underlying IOSurface, Metal texture, and wgpu texture.
 
 Clean does not mean there is no need for CPU-side access control.
 AccessTracker still prevents overlapping GL writes and wgpu reads.
+
+## sampled binding package invariant
+
+A private sampled bind group package must keep the wgpu read lease alive for at
+least as long as the BindGroup may reference the TextureView.
+
+BindGroup creation is not rendering.
+It does not submit GPU work and does not make the object public.
+
+The package lifetime is also the wgpu read access lifetime.
+GL writes must not begin while the sampled binding package is alive.

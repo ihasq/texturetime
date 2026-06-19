@@ -65,6 +65,12 @@ Phase 17 adds the private wgpu read lease and TextureView creation described in
 grants WgpuReading access. It does not create bind groups, samplers, render
 passes, or public texture/view accessors.
 
+Phase 18 adds the private sampled bind group package described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md). It keeps the private read lease alive
+while creating a private sampler, bind group layout, and bind group. It does
+not create shaders, render pipelines, command encoders, queue submissions, or
+public wgpu accessors.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -78,8 +84,9 @@ Construction step state:
 9. GL producer blit into target - implemented internally, marks pending wgpu sync
 10. GL-to-wgpu blocking synchronization - implemented internally
 11. Private wgpu read lease / TextureView - implemented internally
-12. Bind group / sampling integration - future
-13. Public SharedTexture API - future
+12. Private sampled bind group package - implemented internally
+13. Render pass / compositor integration - future
+14. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

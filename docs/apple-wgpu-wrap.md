@@ -107,3 +107,30 @@ are future phases.
 Phase 17 creates only a whole 2D sampled view over the private texture. It does
 not add subresource selection, view format reinterpretation, storage texture
 views, bind groups, samplers, command encoders, or queue submission.
+
+## Phase 18 Private Sampled Binding Package
+
+Phase 18 creates a private sampled bind group package from the private wgpu
+read lease.
+
+The package contains:
+
+- a private read lease
+- a private TextureView
+- a private Sampler
+- a private BindGroupLayout
+- a private BindGroup
+
+It does not create a render pipeline.
+It does not start a render pass.
+It does not submit commands.
+It does not expose any wgpu objects publicly.
+
+The sampled binding package keeps the wgpu read lease alive. Therefore, GL
+writes cannot overlap with the package lifetime because AccessTracker remains
+in WgpuReading state.
+
+The Phase 18 sampler plan is private and defaults to nearest / nearest with
+clamp-to-edge addressing. The bind group layout is private and uses fixed
+bindings: sampled texture at binding 0 and sampler at binding 1. Shader,
+pipeline layout, render pass, and compositor integration are future phases.

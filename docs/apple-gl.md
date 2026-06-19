@@ -4,6 +4,7 @@ Apple GL write target plan:
 
 - Phase 16 implements a private macOS GL-to-wgpu blocking synchronization barrier.
 - Phase 17 can create a private wgpu read lease after that barrier returns the state to Clean.
+- Phase 18 can create a private wgpu sampled binding package from that read lease.
 - It creates a GL texture and framebuffer internally on macOS only.
 - It can blit color from the currently-bound read framebuffer into the private target.
 - It can wait for the pending GL write before future private wgpu reads.
@@ -156,3 +157,16 @@ while it is active because AccessTracker is in WgpuReading state.
 The lease creates a private TextureView over the whole 2D texture only. It does
 not create bind groups, samplers, render passes, command encoders, queue
 submissions, or any public texture/view accessor.
+
+## Private sampled binding package
+
+After GL-to-wgpu synchronization returns the resource to Clean, the Apple
+backend may create a private wgpu sampled binding package.
+
+This package is private and temporary. It contains the private read lease,
+TextureView, Sampler, BindGroupLayout, and BindGroup. It is not a public
+SharedTexture API. It is not a render pass.
+
+The package keeps the read lease alive, so AccessTracker remains in
+WgpuReading state while the package exists. A new GL write cannot begin during
+that lifetime.

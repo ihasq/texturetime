@@ -442,3 +442,40 @@ Phase 17 creates a backend-private whole-texture TextureView only while the
 resource is Clean and CPU-side access state allows WgpuReading. It does not
 create bind groups, samplers, command encoders, render passes, or public
 texture/view accessors.
+
+## Phase 18 private sampled binding package flow
+
+```text
+private AppleGlWriteTargetAllocation = Clean
+  |
+  v
+private AppleWgpuReadLease holding WgpuReadPermit + TextureView
+  |
+  v
+private BindGroupLayout plan: texture binding 0, sampler binding 1
+  |
+  v
+private Sampler plan: nearest / nearest, clamp-to-edge
+  |
+  v
+private wgpu::Device::create_bind_group_layout
+  |
+  v
+private wgpu::Device::create_sampler
+  |
+  v
+private wgpu::Device::create_bind_group
+  |
+  v
+private AppleWgpuSampledBindingPackage holding read lease + binding objects
+  |
+  v
+drop package -> drop read lease -> AccessTracker returns to Idle
+  |
+  v
+NotImplemented for render pipelines, render passes, queue submission, and public SharedTexture construction
+```
+
+Phase 18 creates only a backend-private sampled binding package. It does not
+create shader modules, pipeline layouts, render pipelines, command encoders,
+render passes, queue submissions, or public wgpu object accessors.

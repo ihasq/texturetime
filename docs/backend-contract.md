@@ -78,6 +78,13 @@ A private read lease is not a public SharedTexture API.
 Texture view creation must remain separated from bind group, render pass, and
 compositor integration.
 
+Backend-private binding packages may contain API-specific bind groups,
+samplers, and layouts. These objects must remain private until a
+backend-neutral rendering or presentation abstraction exists.
+
+Bind group creation must remain separated from render pass execution and queue
+submission.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in
