@@ -107,6 +107,11 @@ presentation.
 If a backend submits GPU reads from the shared resource, it must prevent GL
 writes until completion is proven.
 
+Backend-private frame orchestration may compose lower-level backend operations.
+It must not introduce new raw handle exposure or bypass per-stage validation.
+
+Frame orchestration is separate from surface acquisition and presentation.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

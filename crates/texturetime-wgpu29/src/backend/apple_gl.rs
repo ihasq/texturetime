@@ -6,9 +6,11 @@ use core::fmt;
 
 use texturetime_core::{
     plan_synchronization, AccessState, AccessTracker, BackendKind, CrossApiSyncOutcome,
-    CrossApiSyncState, CrossApiSyncWaitConfig, CrossApiSynchronizationDirection, GlBlitFilter,
-    GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
-    PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
+    CrossApiSyncState, CrossApiSyncWaitConfig, CrossApiSynchronizationDirection,
+    FramePipelineConfig, FramePipelineOutcome, FramePipelineReadiness,
+    FramePipelineReadinessReport, FramePipelineStage, GlBlitFilter, GlRect, GlWriteOutcome,
+    GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath, PlatformKind,
+    ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
     TextureTimeFormat, WgpuCommandSubmissionOutcome, WgpuCommandSubmissionReadiness,
     WgpuCommandSubmissionReadinessReport, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness,
     WgpuReadLeaseReadinessReport, WgpuReadPermit, WgpuRenderOutputLoadPolicy,
@@ -378,6 +380,43 @@ impl AppleWgpuCommandSubmissionState {
             sync_state: CrossApiSyncState::Clean,
             access_state: AccessState::WgpuReading,
             strategy: WgpuSubmissionStrategy::BlockingDevicePoll,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleFramePipelineState {
+    target_lifecycle: ResourceLifecycle,
+    ownership: ResourceOwnership,
+    initialization: ResourceInitialization,
+    access_state: AccessState,
+    sync_state: CrossApiSyncState,
+    output_view_provided: bool,
+    queue_provided: bool,
+    gl_context_current: bool,
+    can_blit_from_current_read_framebuffer: bool,
+    can_synchronize_gl_to_wgpu: bool,
+    can_create_sampled_binding_package: bool,
+    can_create_sampling_pipeline_package: bool,
+    can_submit_wgpu_commands: bool,
+}
+
+impl AppleFramePipelineState {
+    fn ready() -> Self {
+        Self {
+            target_lifecycle: ResourceLifecycle::WrappedForGl,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            access_state: AccessState::Idle,
+            sync_state: CrossApiSyncState::Clean,
+            output_view_provided: true,
+            queue_provided: true,
+            gl_context_current: true,
+            can_blit_from_current_read_framebuffer: true,
+            can_synchronize_gl_to_wgpu: true,
+            can_create_sampled_binding_package: true,
+            can_create_sampling_pipeline_package: true,
+            can_submit_wgpu_commands: true,
         }
     }
 }
@@ -1129,6 +1168,105 @@ fn apply_wgpu_submission_completion_state(
     }
 }
 
+fn evaluate_apple_frame_pipeline_readiness_from_state(
+    state: AppleFramePipelineState,
+) -> FramePipelineReadinessReport {
+    let ready = state.target_lifecycle == ResourceLifecycle::WrappedForGl
+        && state.ownership == ResourceOwnership::TextureTimeOwned
+        && state.initialization == ResourceInitialization::Initialized
+        && state.access_state == AccessState::Idle
+        && state.sync_state == CrossApiSyncState::Clean
+        && state.output_view_provided
+        && state.queue_provided
+        && state.gl_context_current
+        && state.can_blit_from_current_read_framebuffer
+        && state.can_synchronize_gl_to_wgpu
+        && state.can_create_sampled_binding_package
+        && state.can_create_sampling_pipeline_package
+        && state.can_submit_wgpu_commands;
+    let readiness = if ready {
+        FramePipelineReadiness::Ready
+    } else {
+        FramePipelineReadiness::NotReady
+    };
+
+    FramePipelineReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        PlatformKind::MacOS,
+        state.target_lifecycle,
+        state.ownership,
+        state.initialization,
+        state.access_state,
+        state.sync_state,
+        state.output_view_provided,
+        state.queue_provided,
+        state.gl_context_current,
+        state.can_blit_from_current_read_framebuffer,
+        state.can_synchronize_gl_to_wgpu,
+        state.can_create_sampled_binding_package,
+        state.can_create_sampling_pipeline_package,
+        state.can_submit_wgpu_commands,
+    )
+}
+
+fn validate_apple_frame_pipeline_readiness_report(
+    report: &FramePipelineReadinessReport,
+) -> Result<(), TextureTimeError> {
+    if report.readiness != FramePipelineReadiness::Ready {
+        return Err(TextureTimeError::FramePipelineUnavailable {
+            backend: report.backend,
+            platform: report.platform,
+            reason: "private Apple frame pipeline requires Ready preflight",
+        });
+    }
+
+    if report.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private Apple frame pipeline must not enable CPU fallback",
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_frame_pipeline_config(config: FramePipelineConfig) -> Result<(), TextureTimeError> {
+    config.validate()?;
+    map_render_output_load_policy(config.output_load_policy)?;
+    map_render_output_store_policy(config.output_store_policy)?;
+    validate_sampling_render_target_format(config.output_format).map_err(|_| {
+        TextureTimeError::InvalidFramePipelineConfig {
+            reason: "frame pipeline output format is not supported",
+        }
+    })
+}
+
+fn frame_pipeline_stage_error(stage: FramePipelineStage, reason: &'static str) -> TextureTimeError {
+    TextureTimeError::FramePipelineFailed {
+        backend: BackendKind::Metal,
+        stage,
+        reason,
+    }
+}
+
+fn frame_pipeline_failure_outcome(
+    stage: FramePipelineStage,
+    gl_write_outcome: Option<GlWriteOutcome>,
+    gl_to_wgpu_sync_outcome: Option<CrossApiSyncOutcome>,
+    wgpu_submission_outcome: Option<WgpuCommandSubmissionOutcome>,
+    final_sync_state: CrossApiSyncState,
+    final_access_state: AccessState,
+) -> FramePipelineOutcome {
+    FramePipelineOutcome::failed_macos_metal(
+        stage,
+        gl_write_outcome,
+        gl_to_wgpu_sync_outcome,
+        wgpu_submission_outcome,
+        final_sync_state,
+        final_access_state,
+    )
+}
+
 fn map_wgpu_sampler_filter(filter: WgpuSamplerFilter) -> wgpu::FilterMode {
     match filter {
         WgpuSamplerFilter::Nearest => wgpu::FilterMode::Nearest,
@@ -1378,6 +1516,30 @@ impl AppleGlWriteTargetAllocation<'_, '_> {
             sync_state: self.sync_state,
             descriptor_matches: backing.descriptor_matches,
             texture_usage_allows_binding: backing.texture_usage_allows_binding,
+        }
+    }
+
+    fn frame_state(
+        &self,
+        access_state: AccessState,
+        output_view_provided: bool,
+        queue_provided: bool,
+        gl_context_current: bool,
+    ) -> AppleFramePipelineState {
+        AppleFramePipelineState {
+            target_lifecycle: self.lifecycle,
+            ownership: self.ownership,
+            initialization: self.initialization,
+            access_state,
+            sync_state: self.sync_state,
+            output_view_provided,
+            queue_provided,
+            gl_context_current,
+            can_blit_from_current_read_framebuffer: true,
+            can_synchronize_gl_to_wgpu: true,
+            can_create_sampled_binding_package: true,
+            can_create_sampling_pipeline_package: true,
+            can_submit_wgpu_commands: true,
         }
     }
 
@@ -2124,19 +2286,19 @@ pub(crate) fn evaluate_private_wgpu_read_lease_readiness_for_macos_target(
 
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn begin_private_wgpu_read_lease_for_macos_target<'lease, 'resource, 'gl>(
-    target: &'lease AppleGlWriteTargetAllocation<'resource, 'gl>,
+    target: &AppleGlWriteTargetAllocation<'resource, 'gl>,
     tracker: &'lease AccessTracker,
-) -> Result<
-    AppleWgpuReadLease<'lease, AppleGlWriteTargetAllocation<'resource, 'gl>>,
-    TextureTimeError,
-> {
+) -> Result<AppleWgpuReadLease<'lease, super::metal::AppleWgpuTextureAllocation>, TextureTimeError>
+where
+    'resource: 'lease,
+{
     let state = target.read_lease_state(tracker.state());
     validate_apple_wgpu_read_lease_preconditions(state)?;
     let permit = begin_wgpu_read_lease_access(tracker)?;
     let view = super::metal::create_private_sampled_texture_view(target.wgpu)?;
 
     Ok(AppleWgpuReadLease {
-        target,
+        target: target.wgpu,
         view,
         permit,
         outcome: successful_wgpu_read_lease_outcome(),
@@ -2260,13 +2422,16 @@ fn create_private_sampled_bind_group(
 #[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
 pub(crate) fn create_private_sampled_binding_package_for_macos_target<'lease, 'resource, 'gl>(
     adapter: &crate::Wgpu29Adapter<'_>,
-    target: &'lease AppleGlWriteTargetAllocation<'resource, 'gl>,
+    target: &AppleGlWriteTargetAllocation<'resource, 'gl>,
     tracker: &'lease AccessTracker,
     sampler_plan: WgpuSamplerPlan,
 ) -> Result<
-    AppleWgpuSampledBindingPackage<'lease, AppleGlWriteTargetAllocation<'resource, 'gl>>,
+    AppleWgpuSampledBindingPackage<'lease, super::metal::AppleWgpuTextureAllocation>,
     TextureTimeError,
-> {
+>
+where
+    'resource: 'lease,
+{
     let report =
         evaluate_private_sampled_binding_readiness_for_macos_target(target, tracker, sampler_plan);
     validate_apple_wgpu_sampled_binding_readiness_report(&report)?;
@@ -2533,6 +2698,141 @@ pub(crate) fn submit_private_sampled_render_pass_for_macos_target<T>(
             reason: "device poll failed",
         }),
     }
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn evaluate_private_macos_apple_frame_pipeline_readiness(
+    target: &AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+    output_view_provided: bool,
+    queue_provided: bool,
+    gl_context_current: bool,
+) -> FramePipelineReadinessReport {
+    evaluate_apple_frame_pipeline_readiness_from_state(target.frame_state(
+        tracker.state(),
+        output_view_provided,
+        queue_provided,
+        gl_context_current,
+    ))
+}
+
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn run_private_macos_apple_frame_pipeline(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    queue: &wgpu::Queue,
+    output_view: &wgpu::TextureView,
+    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    tracker: &AccessTracker,
+    config: FramePipelineConfig,
+) -> Result<FramePipelineOutcome, TextureTimeError> {
+    validate_frame_pipeline_config(config)?;
+    let report = evaluate_apple_frame_pipeline_readiness_from_state(target.frame_state(
+        tracker.state(),
+        true,
+        true,
+        true,
+    ));
+    validate_apple_frame_pipeline_readiness_report(&report)?;
+
+    let gl_write_outcome = blit_current_read_framebuffer_to_macos_cgl_target(
+        target,
+        tracker,
+        config.gl_source_rect,
+        config.gl_filter,
+    )
+    .map_err(|_| {
+        frame_pipeline_stage_error(
+            FramePipelineStage::GlProducerBlit,
+            "GL producer blit failed",
+        )
+    })?;
+    if target.sync_state != CrossApiSyncState::GlWritePendingWgpuSync {
+        return Err(frame_pipeline_stage_error(
+            FramePipelineStage::GlProducerBlit,
+            "GL producer blit did not mark pending wgpu synchronization",
+        ));
+    }
+
+    let gl_to_wgpu_sync_outcome =
+        synchronize_macos_gl_write_for_wgpu_read(target, tracker, config.gl_to_wgpu_sync_wait)
+            .map_err(|_| {
+                frame_pipeline_stage_error(
+                    FramePipelineStage::GlToWgpuSynchronization,
+                    "GL-to-wgpu synchronization failed",
+                )
+            })?;
+    if target.sync_state != CrossApiSyncState::Clean {
+        return Err(frame_pipeline_stage_error(
+            FramePipelineStage::GlToWgpuSynchronization,
+            "GL-to-wgpu synchronization did not return the resource to Clean",
+        ));
+    }
+
+    let binding_package = create_private_sampled_binding_package_for_macos_target(
+        adapter,
+        target,
+        tracker,
+        config.sampler_plan,
+    )
+    .map_err(|_| {
+        frame_pipeline_stage_error(
+            FramePipelineStage::SampledBindingPackage,
+            "sampled binding package creation failed",
+        )
+    })?;
+    let pipeline_package = create_private_sampling_pipeline_package_for_macos_target(
+        adapter,
+        binding_package.bind_group_layout(),
+        config.output_format,
+    )
+    .map_err(|_| {
+        frame_pipeline_stage_error(
+            FramePipelineStage::SamplingPipelinePackage,
+            "sampling pipeline package creation failed",
+        )
+    })?;
+    let target_plan = Wgpu29RenderTargetPlan {
+        format: config.output_format,
+        load_policy: config.output_load_policy,
+        store_policy: config.output_store_policy,
+    };
+    let wgpu_submission_outcome = submit_private_sampled_render_pass_for_macos_target(
+        adapter,
+        queue,
+        output_view,
+        &binding_package,
+        &pipeline_package,
+        target,
+        target_plan,
+        config.wgpu_submission_wait,
+    )
+    .map_err(|_| {
+        frame_pipeline_stage_error(
+            FramePipelineStage::WgpuSubmission,
+            "private wgpu command submission failed",
+        )
+    })?;
+    if target.sync_state != CrossApiSyncState::Clean {
+        return Err(frame_pipeline_stage_error(
+            FramePipelineStage::WgpuSubmission,
+            "private wgpu submission did not return the resource to Clean",
+        ));
+    }
+
+    drop(pipeline_package);
+    drop(binding_package);
+    if tracker.state() != AccessState::Idle {
+        return Err(frame_pipeline_stage_error(
+            FramePipelineStage::WgpuSubmission,
+            "sampled binding package did not release WgpuReading access",
+        ));
+    }
+
+    Ok(FramePipelineOutcome::completed_macos_metal(
+        gl_write_outcome,
+        gl_to_wgpu_sync_outcome,
+        wgpu_submission_outcome,
+    ))
 }
 
 #[cfg(test)]
@@ -3740,6 +4040,220 @@ mod tests {
         assert_eq!(tracker.state(), AccessState::Idle);
     }
 
+    #[test]
+    fn frame_pipeline_readiness_rejects_missing_output_view() {
+        let mut state = AppleFramePipelineState::ready();
+        state.output_view_provided = false;
+
+        let report = evaluate_apple_frame_pipeline_readiness_from_state(state);
+
+        assert_eq!(report.readiness, FramePipelineReadiness::NotReady);
+        assert!(!report.output_view_provided);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_readiness_rejects_missing_queue() {
+        let mut state = AppleFramePipelineState::ready();
+        state.queue_provided = false;
+
+        let report = evaluate_apple_frame_pipeline_readiness_from_state(state);
+
+        assert_eq!(report.readiness, FramePipelineReadiness::NotReady);
+        assert!(!report.queue_provided);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_readiness_rejects_missing_gl_context_evidence() {
+        let mut state = AppleFramePipelineState::ready();
+        state.gl_context_current = false;
+
+        let report = evaluate_apple_frame_pipeline_readiness_from_state(state);
+
+        assert_eq!(report.readiness, FramePipelineReadiness::NotReady);
+        assert!(!report.gl_context_current);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_readiness_rejects_non_clean_start_state() {
+        let mut state = AppleFramePipelineState::ready();
+        state.sync_state = CrossApiSyncState::GlWritePendingWgpuSync;
+
+        let report = evaluate_apple_frame_pipeline_readiness_from_state(state);
+
+        assert_eq!(report.readiness, FramePipelineReadiness::NotReady);
+        assert_eq!(report.sync_state, CrossApiSyncState::GlWritePendingWgpuSync);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_readiness_is_ready_for_valid_private_stage_inputs() {
+        let report =
+            evaluate_apple_frame_pipeline_readiness_from_state(AppleFramePipelineState::ready());
+
+        assert_eq!(report.readiness, FramePipelineReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.platform, PlatformKind::MacOS);
+        assert_eq!(report.target_lifecycle, ResourceLifecycle::WrappedForGl);
+        assert_eq!(report.ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(report.initialization, ResourceInitialization::Initialized);
+        assert_eq!(report.access_state, AccessState::Idle);
+        assert_eq!(report.sync_state, CrossApiSyncState::Clean);
+        assert!(report.output_view_provided);
+        assert!(report.queue_provided);
+        assert!(report.gl_context_current);
+        assert!(report.can_blit_from_current_read_framebuffer);
+        assert!(report.can_synchronize_gl_to_wgpu);
+        assert!(report.can_create_sampled_binding_package);
+        assert!(report.can_create_sampling_pipeline_package);
+        assert!(report.can_submit_wgpu_commands);
+        assert!(!report.supports_cpu_fallback);
+        validate_apple_frame_pipeline_readiness_report(&report).unwrap();
+    }
+
+    #[test]
+    fn frame_pipeline_success_outcome_records_completed_clean_idle() {
+        let gl_write = GlWriteOutcome::full_surface_pending_wgpu_sync();
+        let sync = CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+            CrossApiSyncState::GlWritePendingWgpuSync,
+        );
+        let submission =
+            WgpuCommandSubmissionOutcome::blocking_device_poll_success(CrossApiSyncState::Clean);
+        let outcome = FramePipelineOutcome::completed_macos_metal(gl_write, sync, submission);
+
+        assert!(outcome.completed);
+        assert_eq!(outcome.last_stage, FramePipelineStage::Completed);
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_gl_blit_failure_records_stage_and_clean_state() {
+        let outcome = frame_pipeline_failure_outcome(
+            FramePipelineStage::GlProducerBlit,
+            None,
+            None,
+            None,
+            CrossApiSyncState::Clean,
+            AccessState::Idle,
+        );
+
+        assert!(!outcome.completed);
+        assert_eq!(outcome.last_stage, FramePipelineStage::GlProducerBlit);
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_gl_sync_timeout_records_stage_and_pending_state() {
+        let outcome = frame_pipeline_failure_outcome(
+            FramePipelineStage::GlToWgpuSynchronization,
+            Some(GlWriteOutcome::full_surface_pending_wgpu_sync()),
+            None,
+            None,
+            CrossApiSyncState::GlWritePendingWgpuSync,
+            AccessState::Idle,
+        );
+
+        assert!(!outcome.completed);
+        assert_eq!(
+            outcome.last_stage,
+            FramePipelineStage::GlToWgpuSynchronization
+        );
+        assert_eq!(
+            outcome.final_sync_state,
+            CrossApiSyncState::GlWritePendingWgpuSync
+        );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_sampled_binding_failure_leaves_clean_state() {
+        let outcome = frame_pipeline_failure_outcome(
+            FramePipelineStage::SampledBindingPackage,
+            Some(GlWriteOutcome::full_surface_pending_wgpu_sync()),
+            Some(CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+                CrossApiSyncState::GlWritePendingWgpuSync,
+            )),
+            None,
+            CrossApiSyncState::Clean,
+            AccessState::Idle,
+        );
+
+        assert!(!outcome.completed);
+        assert_eq!(
+            outcome.last_stage,
+            FramePipelineStage::SampledBindingPackage
+        );
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+    }
+
+    #[test]
+    fn frame_pipeline_pipeline_package_failure_leaves_clean_state() {
+        let outcome = frame_pipeline_failure_outcome(
+            FramePipelineStage::SamplingPipelinePackage,
+            Some(GlWriteOutcome::full_surface_pending_wgpu_sync()),
+            Some(CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+                CrossApiSyncState::GlWritePendingWgpuSync,
+            )),
+            None,
+            CrossApiSyncState::Clean,
+            AccessState::Idle,
+        );
+
+        assert!(!outcome.completed);
+        assert_eq!(
+            outcome.last_stage,
+            FramePipelineStage::SamplingPipelinePackage
+        );
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+    }
+
+    #[test]
+    fn frame_pipeline_wgpu_submission_timeout_records_stage_and_pending_state() {
+        let outcome = frame_pipeline_failure_outcome(
+            FramePipelineStage::WgpuSubmission,
+            Some(GlWriteOutcome::full_surface_pending_wgpu_sync()),
+            Some(CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+                CrossApiSyncState::GlWritePendingWgpuSync,
+            )),
+            None,
+            CrossApiSyncState::WgpuReadPendingGlSync,
+            AccessState::Idle,
+        );
+
+        assert!(!outcome.completed);
+        assert_eq!(outcome.last_stage, FramePipelineStage::WgpuSubmission);
+        assert_eq!(
+            outcome.final_sync_state,
+            CrossApiSyncState::WgpuReadPendingGlSync
+        );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_pending_wgpu_read_blocks_subsequent_gl_write() {
+        let state = AppleGlWriteTargetState {
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::WgpuReadPendingGlSync,
+        };
+
+        let error = validate_gl_blit_preconditions(state, GlRect::new(0, 0, 1, 1)).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::SynchronizationRequired {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("pending")
+        ));
+    }
+
     #[cfg(feature = "apple-gl-gleam")]
     #[test]
     fn gl_client_wait_result_mapping_is_explicit() {
@@ -3826,6 +4340,10 @@ mod tests {
         let bundle_path_token = ["render", "_bundle"].concat();
         let indirect_draw_token = ["draw", "_indirect"].concat();
         let async_map_token = ["map", "_async"].concat();
+        let forced_cleaning_token = ["force", "_clean"].concat();
+        let reset_sync_token = ["reset", "_sync_state"].concat();
+        let pending_discard_token = ["discard", "_pending"].concat();
+        let recover_timeout_token = ["recover", "_after_timeout"].concat();
         let non_gl_target_sources = [
             "src/lib.rs",
             "src/backend/mod.rs",
@@ -3876,6 +4394,10 @@ mod tests {
             bundle_path_token.clone(),
             indirect_draw_token.clone(),
             async_map_token.clone(),
+            forced_cleaning_token.clone(),
+            reset_sync_token.clone(),
+            pending_discard_token.clone(),
+            recover_timeout_token.clone(),
         ];
 
         for relative in non_gl_target_sources {
@@ -3932,8 +4454,65 @@ mod tests {
             bundle_path_token,
             indirect_draw_token,
             async_map_token,
+            forced_cleaning_token,
+            reset_sync_token,
+            pending_discard_token,
+            recover_timeout_token,
         ] {
             assert!(!apple_gl.contains(&forbidden));
+        }
+
+        let orchestration_start = apple_gl
+            .find("pub(crate) fn run_private_macos_apple_frame_pipeline")
+            .expect("Phase 22 private frame orchestration function must exist");
+        let orchestration_end = apple_gl[orchestration_start..]
+            .find("\n}\n\n#[cfg(test)]")
+            .map(|offset| orchestration_start + offset)
+            .expect("Phase 22 private frame orchestration function end marker must exist");
+        let orchestration = &apple_gl[orchestration_start..orchestration_end];
+
+        for helper in [
+            "blit_current_read_framebuffer_to_macos_cgl_target",
+            "synchronize_macos_gl_write_for_wgpu_read",
+            "create_private_sampled_binding_package_for_macos_target",
+            "create_private_sampling_pipeline_package_for_macos_target",
+            "submit_private_sampled_render_pass_for_macos_target",
+        ] {
+            assert!(
+                orchestration.contains(helper),
+                "orchestration must call existing helper {helper}"
+            );
+        }
+
+        for forbidden in [
+            "CGLTexImageIOSurface2D".to_owned(),
+            ["glBlit", "Framebuffer"].concat(),
+            ["glFence", "Sync"].concat(),
+            ["glClient", "WaitSync"].concat(),
+            ["glDelete", "Sync"].concat(),
+            [".blit", "_framebuffer"].concat(),
+            [".fence", "_sync"].concat(),
+            [".client", "_wait_sync"].concat(),
+            [".delete", "_sync"].concat(),
+            bind_group_layout_token,
+            sampler_token,
+            bind_group_token,
+            render_pipeline_token,
+            pipeline_layout_token,
+            shader_module_token,
+            command_encoder_token,
+            command_encoder_finish_token,
+            method_submit_token,
+            device_poll_token,
+            render_pass_begin_token,
+            set_pipeline_token,
+            set_bind_group_token,
+            draw_token,
+        ] {
+            assert!(
+                !orchestration.contains(&forbidden),
+                "orchestration directly contains forbidden low-level operation {forbidden}"
+            );
         }
     }
 

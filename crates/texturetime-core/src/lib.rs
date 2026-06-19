@@ -750,6 +750,123 @@ impl WgpuCommandSubmissionReadinessReport {
     }
 }
 
+/// Diagnostic stage for backend-private frame orchestration.
+///
+/// A stage is not a GPU handle and does not imply public resource access.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FramePipelineStage {
+    /// The frame pipeline has not started.
+    NotStarted,
+    /// The backend is blitting from the GL producer into the private GL target.
+    GlProducerBlit,
+    /// The backend is waiting for GL writes to become safe for wgpu reads.
+    GlToWgpuSynchronization,
+    /// The backend is creating the private sampled binding package.
+    SampledBindingPackage,
+    /// The backend is creating the private sampling pipeline package.
+    SamplingPipelinePackage,
+    /// The backend is submitting the private wgpu sampled render pass.
+    WgpuSubmission,
+    /// The private frame pipeline completed successfully.
+    Completed,
+    /// The private frame pipeline failed.
+    Failed,
+}
+
+/// Whether backend-private frame orchestration can start.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FramePipelineReadiness {
+    /// All preflight requirements for private frame orchestration are met.
+    Ready,
+    /// One or more frame orchestration requirements are not yet met.
+    NotReady,
+}
+
+/// Backend-neutral report for private frame orchestration preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramePipelineReadinessReport {
+    /// Overall readiness after evaluating frame pipeline inputs.
+    pub readiness: FramePipelineReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Platform being evaluated.
+    pub platform: PlatformKind,
+    /// Lifecycle of the GL write target at frame start.
+    pub target_lifecycle: ResourceLifecycle,
+    /// Ownership of the target resource chain.
+    pub ownership: ResourceOwnership,
+    /// Initialization state of the target resource chain.
+    pub initialization: ResourceInitialization,
+    /// CPU-side access state at frame start.
+    pub access_state: AccessState,
+    /// Cross-API sync state at frame start.
+    pub sync_state: CrossApiSyncState,
+    /// Whether a caller-provided output view is available.
+    pub output_view_provided: bool,
+    /// Whether a caller-provided queue is available.
+    pub queue_provided: bool,
+    /// Whether current GL context evidence is available.
+    pub gl_context_current: bool,
+    /// Whether the private GL producer blit stage can run.
+    pub can_blit_from_current_read_framebuffer: bool,
+    /// Whether the private GL-to-wgpu synchronization stage can run.
+    pub can_synchronize_gl_to_wgpu: bool,
+    /// Whether the private sampled binding package stage can run.
+    pub can_create_sampled_binding_package: bool,
+    /// Whether the private sampling pipeline package stage can run.
+    pub can_create_sampling_pipeline_package: bool,
+    /// Whether the private command submission stage can run.
+    pub can_submit_wgpu_commands: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl FramePipelineReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: FramePipelineReadiness,
+        backend: BackendKind,
+        platform: PlatformKind,
+        target_lifecycle: ResourceLifecycle,
+        ownership: ResourceOwnership,
+        initialization: ResourceInitialization,
+        access_state: AccessState,
+        sync_state: CrossApiSyncState,
+        output_view_provided: bool,
+        queue_provided: bool,
+        gl_context_current: bool,
+        can_blit_from_current_read_framebuffer: bool,
+        can_synchronize_gl_to_wgpu: bool,
+        can_create_sampled_binding_package: bool,
+        can_create_sampling_pipeline_package: bool,
+        can_submit_wgpu_commands: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            platform,
+            target_lifecycle,
+            ownership,
+            initialization,
+            access_state,
+            sync_state,
+            output_view_provided,
+            queue_provided,
+            gl_context_current,
+            can_blit_from_current_read_framebuffer,
+            can_synchronize_gl_to_wgpu,
+            can_create_sampled_binding_package,
+            can_create_sampling_pipeline_package,
+            can_submit_wgpu_commands,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// Filter mode used by backend-private wgpu sampler plans.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -917,6 +1034,60 @@ impl Default for CrossApiSyncWaitConfig {
     }
 }
 
+/// Backend-neutral configuration for one private frame pipeline run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FramePipelineConfig {
+    /// Source rectangle in the caller-bound GL_READ_FRAMEBUFFER.
+    pub gl_source_rect: GlRect,
+    /// GL color blit filter.
+    pub gl_filter: GlBlitFilter,
+    /// Wait config for GL-to-wgpu synchronization.
+    pub gl_to_wgpu_sync_wait: CrossApiSyncWaitConfig,
+    /// Wait config for wgpu submission completion.
+    pub wgpu_submission_wait: WgpuSubmissionWaitConfig,
+    /// Private wgpu sampler plan.
+    pub sampler_plan: WgpuSamplerPlan,
+    /// Output attachment load policy.
+    pub output_load_policy: WgpuRenderOutputLoadPolicy,
+    /// Output attachment store policy.
+    pub output_store_policy: WgpuRenderOutputStorePolicy,
+    /// Caller-provided output view format.
+    pub output_format: TextureTimeFormat,
+}
+
+impl FramePipelineConfig {
+    /// Creates a conservative Phase 22 frame pipeline config.
+    pub const fn new(gl_source_rect: GlRect, output_format: TextureTimeFormat) -> Self {
+        Self {
+            gl_source_rect,
+            gl_filter: GlBlitFilter::Nearest,
+            gl_to_wgpu_sync_wait: CrossApiSyncWaitConfig {
+                timeout_ns: 1_000_000_000,
+            },
+            wgpu_submission_wait: WgpuSubmissionWaitConfig {
+                timeout_ns: 1_000_000_000,
+            },
+            sampler_plan: WgpuSamplerPlan::NEAREST,
+            output_load_policy: WgpuRenderOutputLoadPolicy::Load,
+            output_store_policy: WgpuRenderOutputStorePolicy::Store,
+            output_format,
+        }
+    }
+
+    /// Validates frame-level configuration that does not depend on backend
+    /// private objects.
+    pub fn validate(&self) -> Result<(), TextureTimeError> {
+        self.gl_source_rect
+            .validate_non_empty_for_backend(BackendKind::Metal)
+            .map_err(|_| TextureTimeError::InvalidFramePipelineConfig {
+                reason: "frame pipeline GL source rectangle must be non-empty",
+            })?;
+        self.gl_to_wgpu_sync_wait.validate()?;
+        self.wgpu_submission_wait.validate()?;
+        Ok(())
+    }
+}
+
 /// Result of a backend-private cross-API synchronization operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CrossApiSyncOutcome {
@@ -1079,6 +1250,76 @@ impl WgpuCommandSubmissionOutcome {
             previous_sync_state,
             next_sync_state: CrossApiSyncState::Clean,
             access_state_during_submission: AccessState::WgpuReading,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of one backend-private frame pipeline orchestration run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramePipelineOutcome {
+    /// Backend used by the frame pipeline.
+    pub backend: BackendKind,
+    /// Platform used by the frame pipeline.
+    pub platform: PlatformKind,
+    /// Whether the full private frame pipeline completed.
+    pub completed: bool,
+    /// Last stage reached by the frame pipeline.
+    pub last_stage: FramePipelineStage,
+    /// Outcome from the GL producer write stage, when reached.
+    pub gl_write_outcome: Option<GlWriteOutcome>,
+    /// Outcome from GL-to-wgpu synchronization, when reached.
+    pub gl_to_wgpu_sync_outcome: Option<CrossApiSyncOutcome>,
+    /// Outcome from wgpu command submission, when reached and completed.
+    pub wgpu_submission_outcome: Option<WgpuCommandSubmissionOutcome>,
+    /// Final cross-API synchronization state after the run.
+    pub final_sync_state: CrossApiSyncState,
+    /// Final CPU-side access state after the run.
+    pub final_access_state: AccessState,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl FramePipelineOutcome {
+    /// Successful Phase 22 private Apple frame pipeline outcome.
+    pub const fn completed_macos_metal(
+        gl_write_outcome: GlWriteOutcome,
+        gl_to_wgpu_sync_outcome: CrossApiSyncOutcome,
+        wgpu_submission_outcome: WgpuCommandSubmissionOutcome,
+    ) -> Self {
+        Self {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            completed: true,
+            last_stage: FramePipelineStage::Completed,
+            gl_write_outcome: Some(gl_write_outcome),
+            gl_to_wgpu_sync_outcome: Some(gl_to_wgpu_sync_outcome),
+            wgpu_submission_outcome: Some(wgpu_submission_outcome),
+            final_sync_state: CrossApiSyncState::Clean,
+            final_access_state: AccessState::Idle,
+            supports_cpu_fallback: false,
+        }
+    }
+
+    /// Failed private Apple frame pipeline outcome for diagnostics and tests.
+    pub const fn failed_macos_metal(
+        last_stage: FramePipelineStage,
+        gl_write_outcome: Option<GlWriteOutcome>,
+        gl_to_wgpu_sync_outcome: Option<CrossApiSyncOutcome>,
+        wgpu_submission_outcome: Option<WgpuCommandSubmissionOutcome>,
+        final_sync_state: CrossApiSyncState,
+        final_access_state: AccessState,
+    ) -> Self {
+        Self {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            completed: false,
+            last_stage,
+            gl_write_outcome,
+            gl_to_wgpu_sync_outcome,
+            wgpu_submission_outcome,
+            final_sync_state,
+            final_access_state,
             supports_cpu_fallback: false,
         }
     }
@@ -1700,6 +1941,20 @@ pub enum TextureTimeError {
         backend: BackendKind,
         reason: &'static str,
     },
+    /// Backend-private frame orchestration cannot start.
+    FramePipelineUnavailable {
+        backend: BackendKind,
+        platform: PlatformKind,
+        reason: &'static str,
+    },
+    /// Backend-private frame orchestration failed at a known stage.
+    FramePipelineFailed {
+        backend: BackendKind,
+        stage: FramePipelineStage,
+        reason: &'static str,
+    },
+    /// Backend-private frame orchestration configuration is invalid.
+    InvalidFramePipelineConfig { reason: &'static str },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -2046,6 +2301,29 @@ impl fmt::Display for TextureTimeError {
                     "wgpu command completion failed for backend {backend:?}: {reason}"
                 )
             }
+            Self::FramePipelineUnavailable {
+                backend,
+                platform,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "frame pipeline unavailable for backend {backend:?} on platform {platform:?}: {reason}"
+                )
+            }
+            Self::FramePipelineFailed {
+                backend,
+                stage,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "frame pipeline failed for backend {backend:?} at stage {stage:?}: {reason}"
+                )
+            }
+            Self::InvalidFramePipelineConfig { reason } => {
+                write!(f, "invalid frame pipeline config: {reason}")
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -2308,6 +2586,89 @@ mod tests {
     }
 
     #[test]
+    fn frame_pipeline_stage_and_readiness_are_explicit() {
+        assert_eq!(
+            FramePipelineStage::NotStarted,
+            FramePipelineStage::NotStarted
+        );
+        assert_eq!(FramePipelineStage::Completed, FramePipelineStage::Completed);
+        assert_eq!(FramePipelineReadiness::Ready, FramePipelineReadiness::Ready);
+    }
+
+    #[test]
+    fn frame_pipeline_readiness_report_does_not_enable_cpu_fallback() {
+        let report = FramePipelineReadinessReport::new(
+            FramePipelineReadiness::Ready,
+            BackendKind::Metal,
+            PlatformKind::MacOS,
+            ResourceLifecycle::WrappedForGl,
+            ResourceOwnership::TextureTimeOwned,
+            ResourceInitialization::Initialized,
+            AccessState::Idle,
+            CrossApiSyncState::Clean,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+            true,
+        );
+
+        assert_eq!(report.readiness, FramePipelineReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert_eq!(report.platform, PlatformKind::MacOS);
+        assert!(report.output_view_provided);
+        assert!(report.queue_provided);
+        assert!(report.gl_context_current);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_config_uses_conservative_defaults_and_validates() {
+        let config =
+            FramePipelineConfig::new(GlRect::new(0, 0, 64, 32), TextureTimeFormat::Bgra8Unorm);
+
+        assert_eq!(config.gl_filter, GlBlitFilter::Nearest);
+        assert_eq!(config.sampler_plan, WgpuSamplerPlan::NEAREST);
+        assert_eq!(config.output_load_policy, WgpuRenderOutputLoadPolicy::Load);
+        assert_eq!(
+            config.output_store_policy,
+            WgpuRenderOutputStorePolicy::Store
+        );
+        assert_eq!(config.output_format, TextureTimeFormat::Bgra8Unorm);
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn frame_pipeline_config_rejects_invalid_inputs() {
+        let empty_rect =
+            FramePipelineConfig::new(GlRect::new(0, 0, 0, 32), TextureTimeFormat::Bgra8Unorm);
+        assert!(matches!(
+            empty_rect.validate().unwrap_err(),
+            TextureTimeError::InvalidFramePipelineConfig { reason }
+                if reason.contains("non-empty")
+        ));
+
+        let mut zero_sync_timeout =
+            FramePipelineConfig::new(GlRect::new(0, 0, 64, 32), TextureTimeFormat::Bgra8Unorm);
+        zero_sync_timeout.gl_to_wgpu_sync_wait.timeout_ns = 0;
+        assert!(matches!(
+            zero_sync_timeout.validate().unwrap_err(),
+            TextureTimeError::InvalidSynchronizationConfig { .. }
+        ));
+
+        let mut zero_submission_timeout =
+            FramePipelineConfig::new(GlRect::new(0, 0, 64, 32), TextureTimeFormat::Bgra8Unorm);
+        zero_submission_timeout.wgpu_submission_wait.timeout_ns = 0;
+        assert!(matches!(
+            zero_submission_timeout.validate().unwrap_err(),
+            TextureTimeError::InvalidWgpuSubmissionConfig { .. }
+        ));
+    }
+
+    #[test]
     fn render_output_policy_defaults_are_load_and_store_semantics() {
         assert_eq!(
             WgpuRenderOutputLoadPolicy::Load,
@@ -2380,6 +2741,50 @@ mod tests {
             outcome.access_state_during_submission,
             AccessState::WgpuReading
         );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_success_outcome_is_completed_clean_and_idle() {
+        let gl_write = GlWriteOutcome::full_surface_pending_wgpu_sync();
+        let sync = CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+            CrossApiSyncState::GlWritePendingWgpuSync,
+        );
+        let submission =
+            WgpuCommandSubmissionOutcome::blocking_device_poll_success(CrossApiSyncState::Clean);
+
+        let outcome = FramePipelineOutcome::completed_macos_metal(gl_write, sync, submission);
+
+        assert!(outcome.completed);
+        assert_eq!(outcome.last_stage, FramePipelineStage::Completed);
+        assert_eq!(outcome.final_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
+        assert_eq!(outcome.gl_write_outcome, Some(gl_write));
+        assert_eq!(outcome.gl_to_wgpu_sync_outcome, Some(sync));
+        assert_eq!(outcome.wgpu_submission_outcome, Some(submission));
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn frame_pipeline_failure_outcome_preserves_failed_stage_and_state() {
+        let outcome = FramePipelineOutcome::failed_macos_metal(
+            FramePipelineStage::WgpuSubmission,
+            Some(GlWriteOutcome::full_surface_pending_wgpu_sync()),
+            Some(CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(
+                CrossApiSyncState::GlWritePendingWgpuSync,
+            )),
+            None,
+            CrossApiSyncState::WgpuReadPendingGlSync,
+            AccessState::Idle,
+        );
+
+        assert!(!outcome.completed);
+        assert_eq!(outcome.last_stage, FramePipelineStage::WgpuSubmission);
+        assert_eq!(
+            outcome.final_sync_state,
+            CrossApiSyncState::WgpuReadPendingGlSync
+        );
+        assert_eq!(outcome.final_access_state, AccessState::Idle);
         assert!(!outcome.supports_cpu_fallback);
     }
 
@@ -3076,6 +3481,29 @@ mod tests {
         assert!(failed.to_string().contains("queue submit"));
         assert!(timed_out.to_string().contains("42"));
         assert!(completion.to_string().contains("device poll failed"));
+    }
+
+    #[test]
+    fn frame_pipeline_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::FramePipelineUnavailable {
+            backend: BackendKind::Metal,
+            platform: PlatformKind::MacOS,
+            reason: "output view is missing",
+        };
+        let failed = TextureTimeError::FramePipelineFailed {
+            backend: BackendKind::Metal,
+            stage: FramePipelineStage::GlToWgpuSynchronization,
+            reason: "GL fence wait timed out",
+        };
+        let invalid = TextureTimeError::InvalidFramePipelineConfig {
+            reason: "source rectangle is empty",
+        };
+
+        assert!(unavailable.to_string().contains("frame pipeline"));
+        assert!(unavailable.to_string().contains("output view"));
+        assert!(failed.to_string().contains("GlToWgpuSynchronization"));
+        assert!(failed.to_string().contains("GL fence wait timed out"));
+        assert!(invalid.to_string().contains("frame pipeline config"));
     }
 
     #[test]

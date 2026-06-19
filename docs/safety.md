@@ -233,3 +233,15 @@ completion is proven. Otherwise GL writes could overlap with GPU reads.
 
 Blocking Device::poll is a correctness-first completion proof.
 It may stall the CPU, but it does not read texture contents back to the CPU.
+
+## frame orchestration invariant
+
+The frame orchestration function must not bypass the lower-level helper
+invariants. It must move through GL write, GL-to-wgpu synchronization, wgpu
+read lease, render pass submission, and completion proof in that order.
+
+A failed frame must leave the resource in a state that prevents unsafe future
+access. Timeouts must not be converted to Clean.
+
+Frame orchestration still does not make private handles public.
+It is an internal composition of backend-private operations.

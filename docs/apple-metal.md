@@ -89,6 +89,12 @@ encoder, encodes the private render pass, submits the command buffer to a
 caller-provided Queue, and waits for completion. It does not acquire or present
 surfaces, read back pixels, or expose public wgpu accessors.
 
+Phase 22 adds private Apple frame orchestration described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md). It composes the existing private GL
+blit, GL-to-wgpu synchronization, binding package, pipeline package, and
+submission helpers for one frame. It does not add new GPU primitives, acquire
+surfaces, present, or expose public wgpu accessors.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -106,8 +112,9 @@ Construction step state:
 13. Private sampled render pipeline package - implemented internally
 14. Private render pass encoding into caller-provided output view - implemented internally
 15. Private command submission and blocking completion - implemented internally
-16. Surface acquisition / present integration - future
-17. Public SharedTexture API - future
+16. Private Apple frame orchestration - implemented internally
+17. Surface acquisition / present integration - future
+18. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

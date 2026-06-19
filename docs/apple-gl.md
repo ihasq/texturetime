@@ -205,3 +205,13 @@ to Clean.
 This does not change the GL target, blit, or GL-to-wgpu synchronization path.
 It only records and submits the private wgpu sampling pass and waits for
 completion.
+
+## Private Apple frame pipeline
+
+Phase 22 drives one private frame from GL producer blit through wgpu submission
+completion. The source framebuffer is still the caller-bound
+GL_READ_FRAMEBUFFER.
+
+No arbitrary source framebuffer id or texture id is imported by texturetime.
+Surface acquisition, surface present, public SharedTexture construction, and
+CPU readback remain out of scope.

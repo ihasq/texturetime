@@ -200,3 +200,24 @@ It does not expose any wgpu objects publicly.
 During submission, the resource enters WgpuReadPendingGlSync.
 Only after Device::poll confirms completion may the backend return the state to
 Clean.
+
+## Phase 22 Private Apple Frame Orchestration
+
+Phase 22 orchestrates the private Apple frame pipeline over existing backend
+pieces.
+
+The private pipeline:
+
+1. blits from the current GL_READ_FRAMEBUFFER into the private GL target
+2. synchronizes GL writes for wgpu reads
+3. creates a private sampled binding package
+4. creates a private sampling pipeline package
+5. submits a private sampled render pass into a caller-provided output view
+6. waits for completion
+
+It does not acquire a surface texture.
+It does not present.
+It does not expose any wgpu or GL objects publicly.
+
+This is correctness-first and not optimized.
+Pipeline and binding package caching are future work.

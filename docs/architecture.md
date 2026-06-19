@@ -590,3 +590,38 @@ Phase 21 submits only backend-private commands to a caller-provided queue and
 waits for completion with a blocking Device::poll path. It does not acquire a
 surface texture, present, read back data, or expose queue, command buffer,
 pipeline, bind group, texture view, or texture handles through the public API.
+
+## Phase 22 private Apple frame orchestration flow
+
+```text
+caller-bound GL_READ_FRAMEBUFFER
+  |
+  v
+private GL producer blit helper
+  |
+  v
+GlWritePendingWgpuSync
+  |
+  v
+private GL-to-wgpu synchronization helper
+  |
+  v
+Clean
+  |
+  v
+private sampled binding package helper
+  |
+  v
+private sampling pipeline package helper
+  |
+  v
+private command submission helper with caller-provided Queue and output view
+  |
+  v
+Clean after completion, or pending sync state on timeout/failure
+```
+
+Phase 22 composes existing backend-private helpers for one macOS Apple frame.
+It does not introduce new GL, CGL, Metal, wgpu, or wgpu-hal primitive calls. It
+also does not cache binding or pipeline packages; that is future optimization
+work with separate invalidation rules.
