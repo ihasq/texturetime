@@ -2,14 +2,15 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 //! wgpu 29 adapter boundary for texturetime.
 //!
-//! This crate owns references to the wgpu 29 / wgpu-hal 29 type universe. Phase
-//! 3 may probe `Device::as_hal`, but it does not create native textures or wrap
-//! HAL resources.
+//! This crate owns references to the wgpu 29 / wgpu-hal 29 type universe. It
+//! can perform dry-run planning and temporary HAL access probes, but it does
+//! not create native textures or wrap HAL resources.
 
 use texturetime_core::{
-    capabilities_for_backend, plan_interop, BackendKind, InteropPlan, PlatformKind,
-    SharedTextureDescriptor, TextureTimeCapabilities, TextureTimeError, TextureTimeFormat,
-    TextureTimeUsage, WgpuAdapter,
+    capabilities_for_backend, plan_interop, plan_synchronization, AccessState, AccessTracker,
+    BackendKind, InteropPlan, PlatformKind, ResourceLifecycle, ResourceOwnership,
+    SharedTextureDescriptor, SynchronizationPlan, TextureTimeCapabilities, TextureTimeError,
+    TextureTimeFormat, TextureTimeUsage, WgpuAdapter, WgpuReadPermit,
 };
 
 /// Result of probing access to the internal wgpu-hal device.
@@ -79,6 +80,14 @@ pub struct Wgpu29BuildPlan {
     pub texture: Wgpu29TextureDescriptorPlan,
     /// HAL access probe result used for this plan.
     pub hal: HalAccessReport,
+    /// Planned resource ownership.
+    pub ownership: ResourceOwnership,
+    /// Planned resource lifecycle state.
+    pub lifecycle: ResourceLifecycle,
+    /// Planned backend synchronization path.
+    pub synchronization: SynchronizationPlan,
+    /// Initial CPU-side access state for the plan.
+    pub access_state: AccessState,
 }
 
 impl<'a> Wgpu29Adapter<'a> {
@@ -159,6 +168,16 @@ impl<'a> Wgpu29Adapter<'a> {
         let hal = self.probe_hal_access()?;
 
         plan_shared_texture_from_parts(desc, self.backend, platform, hal)
+    }
+
+    /// Begins a CPU-side wgpu read access section.
+    ///
+    /// This does not call wgpu APIs and does not perform GPU synchronization.
+    pub fn begin_read<'b>(
+        &'b self,
+        tracker: &'b AccessTracker,
+    ) -> Result<WgpuReadPermit<'b>, TextureTimeError> {
+        tracker.begin_wgpu_read()
     }
 
     fn probe_vulkan_hal_device(&self) -> bool {
@@ -301,11 +320,17 @@ fn build_plan_from_mapped_parts(
         return Err(TextureTimeError::HalAccessUnavailable { backend });
     }
 
+    let synchronization = plan_synchronization(interop.path);
+
     Ok(Wgpu29BuildPlan {
         descriptor: desc.clone(),
         interop,
         texture,
         hal,
+        ownership: ResourceOwnership::TextureTimeOwned,
+        lifecycle: ResourceLifecycle::Planned,
+        synchronization,
+        access_state: AccessState::Idle,
     })
 }
 
@@ -362,6 +387,17 @@ mod tests {
 
     fn hal_report(backend: BackendKind, available: bool) -> HalAccessReport {
         HalAccessReport { backend, available }
+    }
+
+    fn assert_successful_plan_contract(
+        plan: &Wgpu29BuildPlan,
+        expected_sync_path: texturetime_core::SynchronizationPath,
+    ) {
+        assert_eq!(plan.ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(plan.lifecycle, ResourceLifecycle::Planned);
+        assert_eq!(plan.access_state, AccessState::Idle);
+        assert_eq!(plan.synchronization.path, expected_sync_path);
+        assert!(!plan.synchronization.supports_cpu_fallback);
     }
 
     #[test]
@@ -530,6 +566,10 @@ mod tests {
         );
         assert_eq!(plan.texture.format, wgpu::TextureFormat::Rgba8Unorm);
         assert!(!plan.interop.supports_cpu_fallback);
+        assert_successful_plan_contract(
+            &plan,
+            texturetime_core::SynchronizationPath::VulkanExternalSemaphoreFd,
+        );
     }
 
     #[test]
@@ -547,6 +587,10 @@ mod tests {
             texturetime_core::InteropPath::Dx12D3D11SharedHandle
         );
         assert!(!plan.interop.supports_cpu_fallback);
+        assert_successful_plan_contract(
+            &plan,
+            texturetime_core::SynchronizationPath::Dx12SharedFence,
+        );
     }
 
     #[test]
@@ -564,6 +608,10 @@ mod tests {
             texturetime_core::InteropPath::MetalIoSurface
         );
         assert!(!plan.interop.supports_cpu_fallback);
+        assert_successful_plan_contract(
+            &plan,
+            texturetime_core::SynchronizationPath::MetalBackendBoundary,
+        );
     }
 
     #[test]

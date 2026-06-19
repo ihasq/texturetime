@@ -2,7 +2,7 @@
 //! Public facade for texturetime.
 //!
 //! texturetime builds shared GPU targets for GL producers and wgpu consumers.
-//! Phase 1 exposes the API shape without constructing backend resources.
+//! The facade exposes the API shape without constructing backend resources yet.
 //!
 //! GPU blits may still happen when producers populate shared targets; CPU
 //! readback does not.
@@ -34,7 +34,7 @@ impl SharedTextureBuilder {
 
     /// Validates the descriptor and attempts backend construction.
     ///
-    /// Phase 1 intentionally returns `NotImplemented` after validation because
+    /// This intentionally returns `NotImplemented` after validation because
     /// native backend interop has not been introduced yet.
     pub fn build(self) -> Result<SharedTexture, TextureTimeError> {
         self.desc.validate()?;
@@ -47,7 +47,7 @@ impl SharedTextureBuilder {
 
 /// Opaque shared texture handle.
 ///
-/// Phase 1 does not expose a wgpu texture because no backend resource is
+/// The current facade does not expose a wgpu texture because no backend resource is
 /// constructed yet.
 #[derive(Debug)]
 pub struct SharedTexture {

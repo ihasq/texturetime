@@ -51,3 +51,14 @@ Phase 4 dry-run plans fix the wgpu descriptor shape to:
 Phase 3 only probes whether a versioned adapter can reach the matching internal
 wgpu-hal device. A successful probe does not prove that texture sharing is
 implemented or safe to perform.
+
+## Access-state invariant
+
+GL write and wgpu read access must not overlap.
+The safe AccessTracker models this at runtime before backend-specific
+synchronization is implemented.
+
+AccessTracker is not a substitute for GPU synchronization.
+It only models CPU-side API access ordering.
+Backend implementations must still perform the required GPU signal/wait
+operations.

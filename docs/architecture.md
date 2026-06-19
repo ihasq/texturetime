@@ -115,3 +115,33 @@ SharedTextureBuilder remains a future façade for actual construction.
 In Phase 4, versioned adapter crates expose dry-run planning APIs.
 Future construction can use those plans before entering backend-specific native
 resource creation.
+
+## Phase 5 ownership and access flow
+
+```text
+Wgpu29BuildPlan
+  |
+  v
+ResourceOwnership = TextureTimeOwned
+ResourceLifecycle = Planned
+SynchronizationPlan selected
+AccessState = Idle
+  |
+  v
+begin_gl_write() -> GlWritePermit
+  |
+  v
+drop GlWritePermit -> Idle
+  |
+  v
+begin_wgpu_read() -> WgpuReadPermit
+  |
+  v
+drop WgpuReadPermit -> Idle
+```
+
+Phase 5 defines lifecycle and access-state contracts only.
+It does not create a usable SharedTexture.
+
+AccessTracker models CPU-side API access ordering. It does not create fences,
+semaphores, command buffers, native handles, GL objects, or wgpu resources.

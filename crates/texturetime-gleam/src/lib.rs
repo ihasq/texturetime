@@ -2,8 +2,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 //! gleam adapter boundary for texturetime.
 //!
-//! Phase 3 fixes the type boundary for Servo's OpenGL wrapper without touching
-//! GL texture objects, framebuffers, memory objects, or function loading.
+//! This crate fixes the type boundary for Servo's OpenGL wrapper without
+//! touching GL texture objects, framebuffers, memory objects, or function
+//! loading.
 
 use std::{marker::PhantomData, rc::Rc};
 
@@ -72,7 +73,7 @@ impl<'a> GleamAdapter<'a> {
 /// Current gleam GL context wrapper.
 ///
 /// This skeleton keeps future GL calls tied to a current-context token, but
-/// Phase 3 does not perform any GL object operation.
+/// it does not perform any GL object operation.
 pub struct GleamGlContext<'a> {
     gl: &'a dyn gleam::gl::Gl,
     _current: CurrentGlContextToken,
@@ -90,6 +91,16 @@ impl<'a> GleamGlContext<'a> {
     /// Returns the borrowed gleam GL wrapper.
     pub fn gl(&self) -> &'a dyn gleam::gl::Gl {
         self.gl
+    }
+
+    /// Begins a CPU-side GL write access section.
+    ///
+    /// This does not call GL APIs and does not perform GPU synchronization.
+    pub fn begin_write<'b>(
+        &'b self,
+        tracker: &'b texturetime_core::AccessTracker,
+    ) -> Result<texturetime_core::GlWritePermit<'b>, texturetime_core::TextureTimeError> {
+        tracker.begin_gl_write()
     }
 }
 

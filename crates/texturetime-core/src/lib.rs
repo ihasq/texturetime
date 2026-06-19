@@ -9,6 +9,7 @@
 //! readback does not.
 
 use core::fmt;
+use std::{cell::Cell, marker::PhantomData, rc::Rc};
 
 /// wgpu backends considered by texturetime.
 #[non_exhaustive]
@@ -107,6 +108,238 @@ impl InteropPlan {
             path,
             requires_gpu_blit,
             supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Ownership model for a planned or constructed shared resource.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceOwnership {
+    /// The resource is created or owned by texturetime.
+    TextureTimeOwned,
+    /// The resource is borrowed from a wgpu-owned object.
+    BorrowedFromWgpu,
+    /// Reserved for future backend-specific escape hatches.
+    ///
+    /// This is not a safe arbitrary `GLuint` import contract.
+    BorrowedFromGl,
+    /// Ownership has not been established.
+    Unknown,
+}
+
+/// Lifecycle model for a shared texture target.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ResourceLifecycle {
+    /// Descriptor and interop planning only.
+    Planned,
+    /// Native backend resource has been allocated.
+    AllocatedNative,
+    /// Native resource has been wrapped for GL writes.
+    WrappedForGl,
+    /// Native resource has been wrapped for wgpu reads.
+    WrappedForWgpu,
+    /// Resource is ready for normal GL/write and wgpu/read sequencing.
+    Ready,
+    /// Resource was released.
+    Released,
+    /// Resource must not be used after an invariant or runtime failure.
+    Poisoned,
+}
+
+/// CPU-side access state for GL writes and wgpu reads.
+///
+/// This models API access ordering only. It is not GPU synchronization.
+#[non_exhaustive]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AccessState {
+    /// No GL write or wgpu read access is active.
+    #[default]
+    Idle,
+    /// GL write access is active.
+    GlWriting,
+    /// wgpu read access is active.
+    WgpuReading,
+    /// Access has been permanently poisoned.
+    Poisoned,
+}
+
+/// Safe runtime tracker for CPU-side access ordering.
+///
+/// AccessTracker is not a substitute for GPU synchronization. Backend
+/// implementations must still perform required GPU signal and wait operations.
+#[derive(Debug, Default)]
+pub struct AccessTracker {
+    state: Cell<AccessState>,
+}
+
+impl AccessTracker {
+    /// Creates an idle access tracker.
+    pub fn new() -> Self {
+        Self {
+            state: Cell::new(AccessState::Idle),
+        }
+    }
+
+    /// Returns the current CPU-side access state.
+    pub fn state(&self) -> AccessState {
+        self.state.get()
+    }
+
+    /// Begins GL write access if no conflicting access is active.
+    pub fn begin_gl_write(&self) -> Result<GlWritePermit<'_>, TextureTimeError> {
+        match self.state() {
+            AccessState::Idle => {
+                self.state.set(AccessState::GlWriting);
+                Ok(GlWritePermit {
+                    tracker: self,
+                    _not_send_or_sync: PhantomData,
+                })
+            }
+            AccessState::Poisoned => Err(TextureTimeError::ResourcePoisoned {
+                reason: "access tracker is poisoned",
+            }),
+            current => Err(TextureTimeError::AccessConflict {
+                current,
+                requested: AccessState::GlWriting,
+            }),
+        }
+    }
+
+    /// Begins wgpu read access if no conflicting access is active.
+    pub fn begin_wgpu_read(&self) -> Result<WgpuReadPermit<'_>, TextureTimeError> {
+        match self.state() {
+            AccessState::Idle => {
+                self.state.set(AccessState::WgpuReading);
+                Ok(WgpuReadPermit {
+                    tracker: self,
+                    _not_send_or_sync: PhantomData,
+                })
+            }
+            AccessState::Poisoned => Err(TextureTimeError::ResourcePoisoned {
+                reason: "access tracker is poisoned",
+            }),
+            current => Err(TextureTimeError::AccessConflict {
+                current,
+                requested: AccessState::WgpuReading,
+            }),
+        }
+    }
+
+    /// Permanently poisons the tracker.
+    pub fn poison(&self) {
+        self.state.set(AccessState::Poisoned);
+    }
+}
+
+/// RAII guard for active GL write access.
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<texturetime_core::GlWritePermit<'static>>();
+/// ```
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<texturetime_core::GlWritePermit<'static>>();
+/// ```
+#[derive(Debug)]
+pub struct GlWritePermit<'a> {
+    tracker: &'a AccessTracker,
+    _not_send_or_sync: PhantomData<Rc<()>>,
+}
+
+impl Drop for GlWritePermit<'_> {
+    fn drop(&mut self) {
+        if self.tracker.state() == AccessState::GlWriting {
+            self.tracker.state.set(AccessState::Idle);
+        }
+    }
+}
+
+/// RAII guard for active wgpu read access.
+///
+/// ```compile_fail
+/// fn assert_send<T: Send>() {}
+/// assert_send::<texturetime_core::WgpuReadPermit<'static>>();
+/// ```
+///
+/// ```compile_fail
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<texturetime_core::WgpuReadPermit<'static>>();
+/// ```
+#[derive(Debug)]
+pub struct WgpuReadPermit<'a> {
+    tracker: &'a AccessTracker,
+    _not_send_or_sync: PhantomData<Rc<()>>,
+}
+
+impl Drop for WgpuReadPermit<'_> {
+    fn drop(&mut self) {
+        if self.tracker.state() == AccessState::WgpuReading {
+            self.tracker.state.set(AccessState::Idle);
+        }
+    }
+}
+
+/// Planned synchronization path for a backend interop path.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SynchronizationPath {
+    /// Planned Vulkan external semaphore file descriptor path.
+    VulkanExternalSemaphoreFd,
+    /// Planned Direct3D shared fence path.
+    Dx12SharedFence,
+    /// Provisional Metal backend boundary synchronization plan.
+    MetalBackendBoundary,
+    /// No synchronization path is planned.
+    NotPlanned,
+}
+
+/// Planned synchronization behavior for a backend interop path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SynchronizationPlan {
+    /// Planned synchronization path.
+    pub path: SynchronizationPath,
+    /// Whether the producer side must explicitly signal completion.
+    pub requires_explicit_signal: bool,
+    /// Whether the consumer side must explicitly wait before access.
+    pub requires_explicit_wait: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl SynchronizationPlan {
+    /// Creates a synchronization plan while preserving the no-CPU-fallback contract.
+    pub const fn new(
+        path: SynchronizationPath,
+        requires_explicit_signal: bool,
+        requires_explicit_wait: bool,
+    ) -> Self {
+        Self {
+            path,
+            requires_explicit_signal,
+            requires_explicit_wait,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Maps a resource interop path to its planned synchronization path.
+///
+/// Phase 5 does not create semaphores, fences, command buffers, or shared
+/// handles.
+pub const fn plan_synchronization(path: InteropPath) -> SynchronizationPlan {
+    match path {
+        InteropPath::VulkanExternalMemoryFd => {
+            SynchronizationPlan::new(SynchronizationPath::VulkanExternalSemaphoreFd, true, true)
+        }
+        InteropPath::Dx12D3D11SharedHandle => {
+            SynchronizationPlan::new(SynchronizationPath::Dx12SharedFence, true, true)
+        }
+        InteropPath::MetalIoSurface => {
+            SynchronizationPlan::new(SynchronizationPath::MetalBackendBoundary, true, true)
         }
     }
 }
@@ -338,6 +571,13 @@ pub enum TextureTimeError {
     },
     /// A documented unsafe interop invariant was violated.
     UnsafeInvariantViolation { invariant: &'static str },
+    /// A GL/write or wgpu/read access request conflicts with current access.
+    AccessConflict {
+        current: AccessState,
+        requested: AccessState,
+    },
+    /// The resource or access tracker has been poisoned.
+    ResourcePoisoned { reason: &'static str },
 }
 
 impl fmt::Display for TextureTimeError {
@@ -385,6 +625,15 @@ impl fmt::Display for TextureTimeError {
             }
             Self::UnsafeInvariantViolation { invariant } => {
                 write!(f, "unsafe invariant violation: {invariant}")
+            }
+            Self::AccessConflict { current, requested } => {
+                write!(
+                    f,
+                    "access conflict: current {current:?}, requested {requested:?}"
+                )
+            }
+            Self::ResourcePoisoned { reason } => {
+                write!(f, "resource poisoned: {reason}")
             }
         }
     }
@@ -585,5 +834,156 @@ mod tests {
             .to_string()
             .contains("HAL access is unavailable"));
         assert!(invariant.to_string().contains("device identity"));
+    }
+
+    #[test]
+    fn access_tracker_initial_state_is_idle() {
+        let tracker = AccessTracker::new();
+
+        assert_eq!(tracker.state(), AccessState::Idle);
+    }
+
+    #[test]
+    fn begin_gl_write_changes_state_until_drop() {
+        let tracker = AccessTracker::new();
+
+        {
+            let _permit = tracker.begin_gl_write().unwrap();
+            assert_eq!(tracker.state(), AccessState::GlWriting);
+        }
+
+        assert_eq!(tracker.state(), AccessState::Idle);
+    }
+
+    #[test]
+    fn begin_wgpu_read_changes_state_until_drop() {
+        let tracker = AccessTracker::new();
+
+        {
+            let _permit = tracker.begin_wgpu_read().unwrap();
+            assert_eq!(tracker.state(), AccessState::WgpuReading);
+        }
+
+        assert_eq!(tracker.state(), AccessState::Idle);
+    }
+
+    #[test]
+    fn gl_write_conflicts_with_active_gl_write() {
+        let tracker = AccessTracker::new();
+        let _permit = tracker.begin_gl_write().unwrap();
+        let error = tracker.begin_gl_write().unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::GlWriting,
+                requested: AccessState::GlWriting
+            }
+        ));
+    }
+
+    #[test]
+    fn wgpu_read_conflicts_with_active_gl_write() {
+        let tracker = AccessTracker::new();
+        let _permit = tracker.begin_gl_write().unwrap();
+        let error = tracker.begin_wgpu_read().unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::GlWriting,
+                requested: AccessState::WgpuReading
+            }
+        ));
+    }
+
+    #[test]
+    fn gl_write_conflicts_with_active_wgpu_read() {
+        let tracker = AccessTracker::new();
+        let _permit = tracker.begin_wgpu_read().unwrap();
+        let error = tracker.begin_gl_write().unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::AccessConflict {
+                current: AccessState::WgpuReading,
+                requested: AccessState::GlWriting
+            }
+        ));
+    }
+
+    #[test]
+    fn poisoned_tracker_rejects_new_access() {
+        let tracker = AccessTracker::new();
+        tracker.poison();
+
+        assert_eq!(tracker.state(), AccessState::Poisoned);
+        assert!(matches!(
+            tracker.begin_gl_write().unwrap_err(),
+            TextureTimeError::ResourcePoisoned { .. }
+        ));
+        assert!(matches!(
+            tracker.begin_wgpu_read().unwrap_err(),
+            TextureTimeError::ResourcePoisoned { .. }
+        ));
+    }
+
+    #[test]
+    fn dropping_permit_does_not_clear_poisoned_state() {
+        let tracker = AccessTracker::new();
+        let permit = tracker.begin_gl_write().unwrap();
+        tracker.poison();
+        drop(permit);
+
+        assert_eq!(tracker.state(), AccessState::Poisoned);
+    }
+
+    #[test]
+    fn access_error_display_is_specific() {
+        let conflict = TextureTimeError::AccessConflict {
+            current: AccessState::GlWriting,
+            requested: AccessState::WgpuReading,
+        };
+        let poisoned = TextureTimeError::ResourcePoisoned {
+            reason: "test poison",
+        };
+
+        assert!(conflict.to_string().contains("access conflict"));
+        assert!(poisoned.to_string().contains("test poison"));
+    }
+
+    #[test]
+    fn synchronization_maps_vulkan_external_memory_to_external_semaphore() {
+        let plan = plan_synchronization(InteropPath::VulkanExternalMemoryFd);
+
+        assert_eq!(plan.path, SynchronizationPath::VulkanExternalSemaphoreFd);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn synchronization_maps_dx12_shared_handle_to_shared_fence() {
+        let plan = plan_synchronization(InteropPath::Dx12D3D11SharedHandle);
+
+        assert_eq!(plan.path, SynchronizationPath::Dx12SharedFence);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn synchronization_maps_metal_iosurface_to_backend_boundary() {
+        let plan = plan_synchronization(InteropPath::MetalIoSurface);
+
+        assert_eq!(plan.path, SynchronizationPath::MetalBackendBoundary);
+        assert!(!plan.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn all_synchronization_plans_disable_cpu_fallback() {
+        for path in [
+            InteropPath::VulkanExternalMemoryFd,
+            InteropPath::Dx12D3D11SharedHandle,
+            InteropPath::MetalIoSurface,
+        ] {
+            assert!(!plan_synchronization(path).supports_cpu_fallback);
+        }
     }
 }
