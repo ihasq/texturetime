@@ -220,3 +220,25 @@ NotImplemented for Metal texture creation, GL wrapping, wgpu wrapping, and GPU s
 AppleIoSurfaceAllocation is a backend-private owner for the allocated
 IOSurface. It is not exposed through the public API and is not a usable
 SharedTexture.
+
+## Phase 9 Apple IOSurface-backed Metal texture flow
+
+```text
+private AppleIoSurfaceAllocation
+  |
+  v
+AppleMetalTextureDescriptorPlan
+  |
+  v
+MTLTextureDescriptor
+  |
+  v
+private AppleMetalTextureAllocation
+  |
+  v
+NotImplemented for wgpu wrapping, GL wrapping, and GPU synchronization
+```
+
+AppleMetalTextureAllocation is a backend-private owner for an IOSurface-backed
+Metal texture view. It is not exposed through the public API and is not a usable
+SharedTexture.

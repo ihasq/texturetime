@@ -22,6 +22,11 @@ Native allocation may happen in backend-private modules only.
 Allocated native resources must not cross the public API boundary.
 Backend-private allocation is not equivalent to SharedTexture construction.
 
+Backend-private native wrapping may create API-specific views of an allocated
+native resource.
+Such wrappers must remain private until a backend-neutral SharedTexture
+abstraction is complete.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 

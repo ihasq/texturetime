@@ -136,6 +136,8 @@ pub enum ResourceLifecycle {
     Planned,
     /// Native backend resource has been allocated.
     AllocatedNative,
+    /// IOSurface-backed Metal texture exists, but not wgpu or GL wrappers.
+    WrappedForMetal,
     /// Native resource has been wrapped for GL writes.
     WrappedForGl,
     /// Native resource has been wrapped for wgpu reads.
@@ -584,6 +586,12 @@ pub enum TextureTimeError {
         resource: &'static str,
         reason: &'static str,
     },
+    /// A backend-native resource view failed to wrap an allocated resource.
+    NativeWrapFailed {
+        backend: BackendKind,
+        resource: &'static str,
+        reason: &'static str,
+    },
 }
 
 impl fmt::Display for TextureTimeError {
@@ -649,6 +657,16 @@ impl fmt::Display for TextureTimeError {
                 write!(
                     f,
                     "native allocation failed for {resource} on backend {backend:?}: {reason}"
+                )
+            }
+            Self::NativeWrapFailed {
+                backend,
+                resource,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "native wrap failed for {resource} on backend {backend:?}: {reason}"
                 )
             }
         }
@@ -981,6 +999,21 @@ mod tests {
         assert!(message.contains("native allocation failed"));
         assert!(message.contains("Metal"));
         assert!(message.contains("IOSurface"));
+    }
+
+    #[test]
+    fn native_wrap_error_display_is_backend_neutral() {
+        let error = TextureTimeError::NativeWrapFailed {
+            backend: BackendKind::Metal,
+            resource: "MTLTexture",
+            reason: "texture creation returned nil",
+        };
+
+        let message = error.to_string();
+
+        assert!(message.contains("native wrap failed"));
+        assert!(message.contains("Metal"));
+        assert!(message.contains("MTLTexture"));
     }
 
     #[test]

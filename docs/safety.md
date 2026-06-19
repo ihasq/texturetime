@@ -87,3 +87,16 @@ and must outlive any future Metal, GL, or wgpu wrapper derived from it.
 
 Allocating IOSurface does not make the texture usable by wgpu or GL.
 It only advances the lifecycle from Planned to AllocatedNative.
+
+WrappedForMetal means an IOSurface-backed MTLTexture exists, but the resource
+is not yet wrapped as wgpu::Texture and is not yet usable by GL.
+
+IOSurface-backed Metal texture invariant:
+The Metal texture must be created from the same IOSurface retained by the
+allocation wrapper.
+The IOSurface allocation wrapper must outlive the Metal texture wrapper.
+The Metal texture descriptor must match the IOSurface descriptor and the future
+wgpu TextureDescriptor.
+
+Creating an MTLTexture does not make the resource usable by wgpu.
+It only advances the Apple backend lifecycle to WrappedForMetal.

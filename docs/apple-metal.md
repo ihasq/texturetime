@@ -4,11 +4,11 @@ Apple / Metal / IOSurface backend plan:
 
 - This is the first planned backend implementation.
 - IOSurface is the cross-API storage object.
-- Metal texture creation from IOSurface is a future construction step.
+- Metal texture creation from IOSurface is an internal backend step.
 - GL wrapping is a separate future lifecycle step.
 - wgpu wrapping is a separate future lifecycle step.
 - No CPU fallback is allowed.
-- Phase 8 allocates IOSurface only, inside the private backend module.
+- Phase 9 creates an IOSurface-backed Metal texture only, inside the private backend module.
 
 Phase 7 provides a private descriptor and construction recipe only. The recipe
 is not a resource, does not own IOSurface or MTLTexture objects, and does not
@@ -21,10 +21,16 @@ It does not create a GL write target.
 It does not establish GPU synchronization.
 The allocated IOSurface remains a private backend implementation detail.
 
+Phase 9 creates an IOSurface-backed Metal texture internally.
+It does not create wgpu::Texture.
+It does not create a GL write target.
+It does not establish GPU synchronization.
+The Metal texture remains a private backend implementation detail.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
-2. Create Metal texture from IOSurface - future
+2. Create Metal texture from IOSurface - implemented internally
 3. Create wgpu-hal Metal texture wrapper - future
 4. Wrap with wgpu::Texture - future
 5. Create GL write target - future
@@ -42,3 +48,5 @@ cargo test -p texturetime-wgpu29 --target x86_64-apple-darwin -- --ignored
 - Whether GL wrapping will come from surfman-provided IOSurface or texturetime-owned IOSurface
 - Whether Metal synchronization needs explicit command-buffer boundaries or additional fences
 - Exact wgpu-hal Metal texture wrapper API for wgpu 29
+- Long-term stability of wgpu-hal Metal device access for creating the intermediate MTLTexture
+- Whether a small ADR-backed bridge to the metal crate will be required in later wrapping phases
