@@ -1,0 +1,15 @@
+[package]
+name = "texturetime"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/ihasq/texturetime"
+description = "wgpu-first shared texture builder for GL producers"
+
+[features]
+default = []
+wgpu = []
+servo-gl = []
+
+[dependencies]
+texturetime-core = { version = "0.1.0", path = "../texturetime-core" }

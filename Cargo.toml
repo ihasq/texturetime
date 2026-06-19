@@ -1,0 +1,6 @@
+[workspace]
+members = [
+    "crates/texturetime-core",
+    "crates/texturetime",
+]
+resolver = "2"
