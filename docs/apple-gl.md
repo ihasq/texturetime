@@ -179,3 +179,16 @@ synchronization remain private backend steps.
 The new render pipeline package is private and only prepares future wgpu-side
 sampling. It does not create a command encoder, begin a render pass, draw,
 submit GPU work, present a surface, or expose any wgpu object publicly.
+
+## Private sampled render pass encoding
+
+Phase 20 does not change GL behavior. The GL target, GL blit, and
+GL-to-wgpu synchronization remain private backend steps.
+
+The render pass encoding only reads the synchronized private wgpu texture. It
+uses the private sampled binding package and private sampled render pipeline
+package to record a fullscreen-triangle draw into a caller-provided
+CommandEncoder and caller-provided output TextureView.
+
+Phase 20 does not create a command encoder, submit a queue, present a surface,
+perform CPU readback, or expose wgpu objects publicly.

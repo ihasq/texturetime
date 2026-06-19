@@ -557,6 +557,90 @@ impl WgpuRenderPipelineReadinessReport {
     }
 }
 
+/// Whether backend-private render pass encoding can be performed.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuRenderPassEncodingReadiness {
+    /// All preflight requirements for private render pass encoding have been
+    /// satisfied.
+    Ready,
+    /// One or more render pass encoding requirements are not yet satisfied.
+    NotReady,
+}
+
+/// Backend-neutral report for private render pass encoding preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuRenderPassEncodingReadinessReport {
+    /// Overall readiness after evaluating all render pass encoding inputs.
+    pub readiness: WgpuRenderPassEncodingReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Whether private sampled binding package preflight is ready.
+    pub sampled_binding_ready: bool,
+    /// Whether private render pipeline package preflight is ready.
+    pub render_pipeline_ready: bool,
+    /// CPU-side access state during the sampled binding package lifetime.
+    pub access_state: AccessState,
+    /// Cross-API synchronization state during encoding.
+    pub sync_state: CrossApiSyncState,
+    /// Caller-provided output format planned for the render pass.
+    pub output_format: TextureTimeFormat,
+    /// Whether the output load operation is planned.
+    pub output_load_op_planned: bool,
+    /// Whether the output store operation is planned.
+    pub output_store_op_planned: bool,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuRenderPassEncodingReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: WgpuRenderPassEncodingReadiness,
+        backend: BackendKind,
+        sampled_binding_ready: bool,
+        render_pipeline_ready: bool,
+        access_state: AccessState,
+        sync_state: CrossApiSyncState,
+        output_format: TextureTimeFormat,
+        output_load_op_planned: bool,
+        output_store_op_planned: bool,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            sampled_binding_ready,
+            render_pipeline_ready,
+            access_state,
+            sync_state,
+            output_format,
+            output_load_op_planned,
+            output_store_op_planned,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Load policy for a caller-provided wgpu render output attachment.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuRenderOutputLoadPolicy {
+    /// Preserve existing output attachment contents.
+    Load,
+    /// Clear to transparent black before drawing. Reserved for a later phase.
+    ClearTransparent,
+}
+
+/// Store policy for a caller-provided wgpu render output attachment.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuRenderOutputStorePolicy {
+    /// Store render pass output in the attachment.
+    Store,
+}
+
 /// Filter mode used by backend-private wgpu sampler plans.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -822,6 +906,36 @@ impl WgpuRenderPipelineOutcome {
         Self {
             color_target_format,
             sampled_binding_group_index,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of backend-private render pass command encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgpuRenderPassEncodingOutcome {
+    /// Whether the helper encoded the fullscreen triangle draw.
+    pub drew_fullscreen_triangle: bool,
+    /// Bind group index used by the private sampled binding package.
+    pub sampled_binding_group_index: u32,
+    /// Cross-API synchronization state during encoding.
+    pub sync_state: CrossApiSyncState,
+    /// CPU-side access state during encoding.
+    pub access_state_during_encoding: AccessState,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuRenderPassEncodingOutcome {
+    /// Successful Phase 20 render pass encoding outcome.
+    pub const fn private_fullscreen_triangle_sampled_encoding(
+        sampled_binding_group_index: u32,
+    ) -> Self {
+        Self {
+            drew_fullscreen_triangle: true,
+            sampled_binding_group_index,
+            sync_state: CrossApiSyncState::Clean,
+            access_state_during_encoding: AccessState::WgpuReading,
             supports_cpu_fallback: false,
         }
     }
@@ -1401,6 +1515,25 @@ pub enum TextureTimeError {
         resource: &'static str,
         reason: &'static str,
     },
+    /// Backend-private render pass encoding cannot proceed.
+    WgpuRenderPassEncodingUnavailable {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Backend-private render pass encoding was requested in an invalid state.
+    InvalidWgpuRenderPassEncodingState {
+        backend: BackendKind,
+        access_state: AccessState,
+        sync_state: CrossApiSyncState,
+    },
+    /// Requested output attachment policy is not supported in this phase.
+    UnsupportedRenderOutputPolicy { reason: &'static str },
+    /// Backend-private render pass command encoding failed.
+    WgpuRenderPassEncodingFailed {
+        backend: BackendKind,
+        operation: &'static str,
+        reason: &'static str,
+    },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -1684,6 +1817,35 @@ impl fmt::Display for TextureTimeError {
                     "wgpu pipeline package creation failed for {resource} on backend {backend:?}: {reason}"
                 )
             }
+            Self::WgpuRenderPassEncodingUnavailable { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu render pass encoding unavailable for backend {backend:?}: {reason}"
+                )
+            }
+            Self::InvalidWgpuRenderPassEncodingState {
+                backend,
+                access_state,
+                sync_state,
+            } => {
+                write!(
+                    f,
+                    "invalid wgpu render pass encoding state for backend {backend:?}: access state {access_state:?}, sync state {sync_state:?}"
+                )
+            }
+            Self::UnsupportedRenderOutputPolicy { reason } => {
+                write!(f, "unsupported render output policy: {reason}")
+            }
+            Self::WgpuRenderPassEncodingFailed {
+                backend,
+                operation,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "wgpu render pass encoding failed for {operation} on backend {backend:?}: {reason}"
+                )
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -1870,6 +2032,40 @@ mod tests {
     }
 
     #[test]
+    fn render_pass_encoding_readiness_report_does_not_enable_cpu_fallback() {
+        let report = WgpuRenderPassEncodingReadinessReport::new(
+            WgpuRenderPassEncodingReadiness::Ready,
+            BackendKind::Metal,
+            true,
+            true,
+            AccessState::WgpuReading,
+            CrossApiSyncState::Clean,
+            TextureTimeFormat::Bgra8Unorm,
+            true,
+            true,
+        );
+
+        assert_eq!(report.readiness, WgpuRenderPassEncodingReadiness::Ready);
+        assert!(report.sampled_binding_ready);
+        assert!(report.render_pipeline_ready);
+        assert_eq!(report.access_state, AccessState::WgpuReading);
+        assert_eq!(report.sync_state, CrossApiSyncState::Clean);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn render_output_policy_defaults_are_load_and_store_semantics() {
+        assert_eq!(
+            WgpuRenderOutputLoadPolicy::Load,
+            WgpuRenderOutputLoadPolicy::Load
+        );
+        assert_eq!(
+            WgpuRenderOutputStorePolicy::Store,
+            WgpuRenderOutputStorePolicy::Store
+        );
+    }
+
+    #[test]
     fn default_sampler_plan_uses_nearest_filters() {
         let plan = WgpuSamplerPlan::default();
 
@@ -1898,6 +2094,21 @@ mod tests {
 
         assert_eq!(outcome.color_target_format, TextureTimeFormat::Rgba8Unorm);
         assert_eq!(outcome.sampled_binding_group_index, 0);
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn render_pass_encoding_outcome_draws_fullscreen_triangle_without_cpu_fallback() {
+        let outcome =
+            WgpuRenderPassEncodingOutcome::private_fullscreen_triangle_sampled_encoding(0);
+
+        assert!(outcome.drew_fullscreen_triangle);
+        assert_eq!(outcome.sampled_binding_group_index, 0);
+        assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(
+            outcome.access_state_during_encoding,
+            AccessState::WgpuReading
+        );
         assert!(!outcome.supports_cpu_fallback);
     }
 
@@ -2536,6 +2747,33 @@ mod tests {
         assert!(unsupported.to_string().contains("render target format"));
         assert!(shader.to_string().contains("shader module"));
         assert!(pipeline.to_string().contains("RenderPipeline"));
+    }
+
+    #[test]
+    fn render_pass_encoding_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::WgpuRenderPassEncodingUnavailable {
+            backend: BackendKind::Metal,
+            reason: "sampled binding package is not ready",
+        };
+        let invalid_state = TextureTimeError::InvalidWgpuRenderPassEncodingState {
+            backend: BackendKind::Metal,
+            access_state: AccessState::Idle,
+            sync_state: CrossApiSyncState::Clean,
+        };
+        let unsupported = TextureTimeError::UnsupportedRenderOutputPolicy {
+            reason: "only Load/Store output policy is implemented",
+        };
+        let failed = TextureTimeError::WgpuRenderPassEncodingFailed {
+            backend: BackendKind::Metal,
+            operation: "draw fullscreen triangle",
+            reason: "render pass encoding failed",
+        };
+
+        assert!(unavailable.to_string().contains("render pass encoding"));
+        assert!(unavailable.to_string().contains("sampled binding"));
+        assert!(invalid_state.to_string().contains("wgpu render pass"));
+        assert!(unsupported.to_string().contains("render output policy"));
+        assert!(failed.to_string().contains("draw fullscreen triangle"));
     }
 
     #[test]

@@ -92,6 +92,14 @@ backend-neutral rendering abstraction exists.
 Pipeline creation must remain separated from render pass execution and queue
 submission.
 
+Backend-private render pass encoding may record commands into a caller-provided
+encoder and output view.
+It must remain separated from command encoder creation, queue submission, and
+surface presentation.
+
+Render pass encoding must not detach private bind groups or texture views from
+their read lease.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

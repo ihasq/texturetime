@@ -160,3 +160,27 @@ vertex buffer is created in this phase.
 Pipeline creation is not rendering. Render pass execution, draw calls, queue
 submission, surface presentation, and public compositor integration remain
 future phases.
+
+## Phase 20 Private Render Pass Encoding
+
+Phase 20 encodes a private render pass that samples the private texture into a
+caller-provided output TextureView.
+
+The render pass:
+
+- uses the private sampled bind group package
+- uses the private sampled render pipeline package
+- draws a fullscreen triangle
+- stores into the output attachment
+
+It does not create a command encoder.
+It does not submit the command buffer.
+It does not present a surface.
+It does not expose any wgpu objects publicly.
+
+The output view is caller-provided.
+Phase 20 does not own or create the final presentation target.
+
+Render pass encoding only records commands into the caller-provided encoder.
+It does not execute the command buffer; queue submission remains a future
+compositor integration phase.

@@ -210,3 +210,14 @@ as the private sampled binding package.
 Render pipeline creation is not rendering.
 It does not access the texture contents, does not submit GPU work, and does
 not make private handles public.
+
+## render pass encoding invariant
+
+Private render pass encoding may only borrow a live sampled binding package,
+which keeps the wgpu read lease alive for the duration of encoding.
+
+Encoding a render pass is not submission.
+The command buffer is not executed until a future caller submits it.
+
+The output view is caller-owned.
+texturetime does not present, own, or read back the output target in Phase 20.

@@ -517,3 +517,38 @@ Phase 19 creates only a backend-private sampled render pipeline package. It
 does not begin a render pass, issue draw calls, submit GPU work, present a
 surface, or expose shader modules, pipeline layouts, render pipelines, bind
 groups, texture views, or textures through the public API.
+
+## Phase 20 private sampled render pass encoding flow
+
+```text
+private AppleWgpuSampledBindingPackage holding WgpuReadPermit
+  |
+  v
+private AppleWgpuSamplingPipelinePackage
+  |
+  v
+caller-provided wgpu::CommandEncoder
+  |
+  v
+caller-provided output wgpu::TextureView
+  |
+  v
+private begin_render_pass with Load / Store output policy
+  |
+  v
+set private sampled render pipeline
+  |
+  v
+set private sampled bind group at group 0
+  |
+  v
+draw fullscreen triangle: vertices 0..3, instances 0..1
+  |
+  v
+NotImplemented for command encoder creation, queue submission, surface presentation, and public SharedTexture construction
+```
+
+Phase 20 records only backend-private render pass commands into caller-owned
+wgpu objects. It does not create a command encoder, submit a queue, present a
+surface, read back data, or expose render pass, pipeline, bind group, texture
+view, or texture handles through the public API.

@@ -10,7 +10,9 @@ use texturetime_core::{
     GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
     PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
     TextureTimeFormat, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness, WgpuReadLeaseReadinessReport,
-    WgpuReadPermit, WgpuRenderPipelineOutcome, WgpuRenderPipelineReadiness,
+    WgpuReadPermit, WgpuRenderOutputLoadPolicy, WgpuRenderOutputStorePolicy,
+    WgpuRenderPassEncodingOutcome, WgpuRenderPassEncodingReadiness,
+    WgpuRenderPassEncodingReadinessReport, WgpuRenderPipelineOutcome, WgpuRenderPipelineReadiness,
     WgpuRenderPipelineReadinessReport, WgpuSampledBindingOutcome, WgpuSampledBindingReadiness,
     WgpuSampledBindingReadinessReport, WgpuSamplerFilter, WgpuSamplerPlan,
 };
@@ -279,6 +281,32 @@ impl Wgpu29SamplingRenderPipelinePlan {
     }
 }
 
+pub(crate) const PRIVATE_SAMPLED_BIND_GROUP_INDEX: u32 = 0;
+pub(crate) const PRIVATE_FULLSCREEN_TRIANGLE_VERTEX_START: u32 = 0;
+pub(crate) const PRIVATE_FULLSCREEN_TRIANGLE_VERTEX_END: u32 = 3;
+pub(crate) const PRIVATE_FULLSCREEN_TRIANGLE_INSTANCE_START: u32 = 0;
+pub(crate) const PRIVATE_FULLSCREEN_TRIANGLE_INSTANCE_END: u32 = 1;
+
+/// Fixed Phase 20 caller-provided output attachment plan.
+///
+/// This is a planning artifact. It does not own or create an output texture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Wgpu29RenderTargetPlan {
+    pub(crate) format: TextureTimeFormat,
+    pub(crate) load_policy: WgpuRenderOutputLoadPolicy,
+    pub(crate) store_policy: WgpuRenderOutputStorePolicy,
+}
+
+impl Wgpu29RenderTargetPlan {
+    pub(crate) const fn new(format: TextureTimeFormat) -> Self {
+        Self {
+            format,
+            load_policy: WgpuRenderOutputLoadPolicy::Load,
+            store_policy: WgpuRenderOutputStorePolicy::Store,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct AppleWgpuSamplingPipelineState {
     sampled_binding_ready: bool,
@@ -296,6 +324,31 @@ impl AppleWgpuSamplingPipelineState {
             shader_planned: true,
             pipeline_layout_planned: true,
             render_pipeline_planned: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleWgpuRenderPassEncodingState {
+    sampled_binding_ready: bool,
+    render_pipeline_ready: bool,
+    access_state: AccessState,
+    sync_state: CrossApiSyncState,
+    output_format: TextureTimeFormat,
+    output_load_op_planned: bool,
+    output_store_op_planned: bool,
+}
+
+impl AppleWgpuRenderPassEncodingState {
+    fn ready(output_format: TextureTimeFormat) -> Self {
+        Self {
+            sampled_binding_ready: true,
+            render_pipeline_ready: true,
+            access_state: AccessState::WgpuReading,
+            sync_state: CrossApiSyncState::Clean,
+            output_format,
+            output_load_op_planned: true,
+            output_store_op_planned: true,
         }
     }
 }
@@ -694,6 +747,190 @@ const fn successful_sampling_pipeline_outcome(
     WgpuRenderPipelineOutcome::private_sampled_pipeline(
         plan.color_target_format,
         plan.sampled_bind_group_index,
+    )
+}
+
+fn render_output_policy_is_supported(plan: &Wgpu29RenderTargetPlan) -> bool {
+    matches!(plan.load_policy, WgpuRenderOutputLoadPolicy::Load)
+        && matches!(plan.store_policy, WgpuRenderOutputStorePolicy::Store)
+}
+
+fn validate_render_target_plan(plan: &Wgpu29RenderTargetPlan) -> Result<(), TextureTimeError> {
+    validate_sampling_render_target_format(plan.format)?;
+
+    if !matches!(plan.load_policy, WgpuRenderOutputLoadPolicy::Load) {
+        return Err(TextureTimeError::UnsupportedRenderOutputPolicy {
+            reason: "Phase 20 supports Load output policy only",
+        });
+    }
+
+    if !matches!(plan.store_policy, WgpuRenderOutputStorePolicy::Store) {
+        return Err(TextureTimeError::UnsupportedRenderOutputPolicy {
+            reason: "Phase 20 supports Store output policy only",
+        });
+    }
+
+    Ok(())
+}
+
+fn map_render_output_load_policy(
+    policy: WgpuRenderOutputLoadPolicy,
+) -> Result<wgpu::LoadOp<wgpu::Color>, TextureTimeError> {
+    match policy {
+        WgpuRenderOutputLoadPolicy::Load => Ok(wgpu::LoadOp::Load),
+        WgpuRenderOutputLoadPolicy::ClearTransparent => {
+            Err(TextureTimeError::UnsupportedRenderOutputPolicy {
+                reason: "ClearTransparent output policy is reserved for a later phase",
+            })
+        }
+        _ => Err(TextureTimeError::UnsupportedRenderOutputPolicy {
+            reason: "unknown render output load policy",
+        }),
+    }
+}
+
+fn map_render_output_store_policy(
+    policy: WgpuRenderOutputStorePolicy,
+) -> Result<wgpu::StoreOp, TextureTimeError> {
+    match policy {
+        WgpuRenderOutputStorePolicy::Store => Ok(wgpu::StoreOp::Store),
+        _ => Err(TextureTimeError::UnsupportedRenderOutputPolicy {
+            reason: "unknown render output store policy",
+        }),
+    }
+}
+
+fn evaluate_apple_wgpu_render_pass_encoding_readiness_from_state(
+    state: AppleWgpuRenderPassEncodingState,
+) -> WgpuRenderPassEncodingReadinessReport {
+    let ready = state.sampled_binding_ready
+        && state.render_pipeline_ready
+        && state.access_state == AccessState::WgpuReading
+        && state.sync_state == CrossApiSyncState::Clean
+        && color_target_format_is_supported(state.output_format)
+        && state.output_load_op_planned
+        && state.output_store_op_planned;
+    let readiness = if ready {
+        WgpuRenderPassEncodingReadiness::Ready
+    } else {
+        WgpuRenderPassEncodingReadiness::NotReady
+    };
+
+    WgpuRenderPassEncodingReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        state.sampled_binding_ready,
+        state.render_pipeline_ready,
+        state.access_state,
+        state.sync_state,
+        state.output_format,
+        state.output_load_op_planned,
+        state.output_store_op_planned,
+    )
+}
+
+fn validate_apple_wgpu_render_pass_encoding_readiness_report(
+    report: &WgpuRenderPassEncodingReadinessReport,
+) -> Result<(), TextureTimeError> {
+    validate_sampling_render_target_format(report.output_format)?;
+
+    if report.readiness != WgpuRenderPassEncodingReadiness::Ready {
+        if report.access_state != AccessState::WgpuReading
+            || report.sync_state != CrossApiSyncState::Clean
+        {
+            return Err(TextureTimeError::InvalidWgpuRenderPassEncodingState {
+                backend: report.backend,
+                access_state: report.access_state,
+                sync_state: report.sync_state,
+            });
+        }
+
+        return Err(TextureTimeError::WgpuRenderPassEncodingUnavailable {
+            backend: report.backend,
+            reason: "private render pass encoding requires Ready preflight",
+        });
+    }
+
+    if report.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private render pass encoding must not enable CPU fallback",
+        });
+    }
+
+    Ok(())
+}
+
+fn render_pass_encoding_state_from_packages(
+    binding_outcome: WgpuSampledBindingOutcome,
+    pipeline_outcome: WgpuRenderPipelineOutcome,
+    target_plan: &Wgpu29RenderTargetPlan,
+) -> AppleWgpuRenderPassEncodingState {
+    AppleWgpuRenderPassEncodingState {
+        sampled_binding_ready: binding_outcome.access_state_during_binding
+            == AccessState::WgpuReading
+            && binding_outcome.sync_state == CrossApiSyncState::Clean
+            && !binding_outcome.supports_cpu_fallback,
+        render_pipeline_ready: pipeline_outcome.sampled_binding_group_index
+            == PRIVATE_SAMPLED_BIND_GROUP_INDEX
+            && pipeline_outcome.color_target_format == target_plan.format
+            && !pipeline_outcome.supports_cpu_fallback,
+        access_state: binding_outcome.access_state_during_binding,
+        sync_state: binding_outcome.sync_state,
+        output_format: target_plan.format,
+        output_load_op_planned: matches!(target_plan.load_policy, WgpuRenderOutputLoadPolicy::Load),
+        output_store_op_planned: matches!(
+            target_plan.store_policy,
+            WgpuRenderOutputStorePolicy::Store
+        ),
+    }
+}
+
+fn validate_render_pass_package_contract(
+    binding_outcome: WgpuSampledBindingOutcome,
+    pipeline_outcome: WgpuRenderPipelineOutcome,
+    target_plan: &Wgpu29RenderTargetPlan,
+) -> Result<(), TextureTimeError> {
+    validate_render_target_plan(target_plan)?;
+
+    if binding_outcome.sync_state != CrossApiSyncState::Clean
+        || binding_outcome.access_state_during_binding != AccessState::WgpuReading
+    {
+        return Err(TextureTimeError::InvalidWgpuRenderPassEncodingState {
+            backend: BackendKind::Metal,
+            access_state: binding_outcome.access_state_during_binding,
+            sync_state: binding_outcome.sync_state,
+        });
+    }
+
+    if binding_outcome.supports_cpu_fallback || pipeline_outcome.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private render pass encoding must not enable CPU fallback",
+        });
+    }
+
+    if pipeline_outcome.color_target_format != target_plan.format {
+        return Err(TextureTimeError::WgpuRenderPassEncodingUnavailable {
+            backend: BackendKind::Metal,
+            reason: "render pipeline color target format must match output target format",
+        });
+    }
+
+    if pipeline_outcome.sampled_binding_group_index != PRIVATE_SAMPLED_BIND_GROUP_INDEX {
+        return Err(TextureTimeError::WgpuRenderPassEncodingUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private render pass encoding requires bind group index 0",
+        });
+    }
+
+    let state =
+        render_pass_encoding_state_from_packages(binding_outcome, pipeline_outcome, target_plan);
+    let report = evaluate_apple_wgpu_render_pass_encoding_readiness_from_state(state);
+    validate_apple_wgpu_render_pass_encoding_readiness_report(&report)
+}
+
+const fn successful_render_pass_encoding_outcome() -> WgpuRenderPassEncodingOutcome {
+    WgpuRenderPassEncodingOutcome::private_fullscreen_triangle_sampled_encoding(
+        PRIVATE_SAMPLED_BIND_GROUP_INDEX,
     )
 }
 
@@ -1961,6 +2198,60 @@ pub(crate) fn create_private_sampling_pipeline_package_for_macos_target(
     })
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn encode_private_sampled_texture_render_pass_for_macos_target<T>(
+    encoder: &mut wgpu::CommandEncoder,
+    output_view: &wgpu::TextureView,
+    binding_package: &AppleWgpuSampledBindingPackage<
+        '_,
+        T,
+        wgpu::BindGroupLayout,
+        wgpu::Sampler,
+        wgpu::BindGroup,
+        wgpu::TextureView,
+    >,
+    pipeline_package: &AppleWgpuSamplingPipelinePackage,
+    target_plan: Wgpu29RenderTargetPlan,
+) -> Result<WgpuRenderPassEncodingOutcome, TextureTimeError> {
+    validate_render_pass_package_contract(
+        binding_package.outcome(),
+        pipeline_package.outcome,
+        &target_plan,
+    )?;
+
+    let load = map_render_output_load_policy(target_plan.load_policy)?;
+    let store = map_render_output_store_policy(target_plan.store_policy)?;
+    let color_attachments = [Some(wgpu::RenderPassColorAttachment {
+        view: output_view,
+        depth_slice: None,
+        resolve_target: None,
+        ops: wgpu::Operations { load, store },
+    })];
+
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("texturetime private sampled render pass"),
+            color_attachments: &color_attachments,
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline_package.render_pipeline);
+        pass.set_bind_group(
+            PRIVATE_SAMPLED_BIND_GROUP_INDEX,
+            binding_package.bind_group(),
+            &[],
+        );
+        pass.draw(
+            PRIVATE_FULLSCREEN_TRIANGLE_VERTEX_START..PRIVATE_FULLSCREEN_TRIANGLE_VERTEX_END,
+            PRIVATE_FULLSCREEN_TRIANGLE_INSTANCE_START..PRIVATE_FULLSCREEN_TRIANGLE_INSTANCE_END,
+        );
+    }
+
+    Ok(successful_render_pass_encoding_outcome())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2839,6 +3130,150 @@ mod tests {
         );
     }
 
+    #[test]
+    fn render_pass_encoding_readiness_is_not_ready_without_sampled_binding() {
+        let mut state = AppleWgpuRenderPassEncodingState::ready(TextureTimeFormat::Bgra8Unorm);
+        state.sampled_binding_ready = false;
+
+        let report = evaluate_apple_wgpu_render_pass_encoding_readiness_from_state(state);
+
+        assert_eq!(report.readiness, WgpuRenderPassEncodingReadiness::NotReady);
+        assert!(!report.sampled_binding_ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn render_pass_encoding_readiness_is_not_ready_without_pipeline() {
+        let mut state = AppleWgpuRenderPassEncodingState::ready(TextureTimeFormat::Bgra8Unorm);
+        state.render_pipeline_ready = false;
+
+        let report = evaluate_apple_wgpu_render_pass_encoding_readiness_from_state(state);
+
+        assert_eq!(report.readiness, WgpuRenderPassEncodingReadiness::NotReady);
+        assert!(!report.render_pipeline_ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn render_pass_encoding_readiness_is_ready_for_valid_private_packages() {
+        let report = evaluate_apple_wgpu_render_pass_encoding_readiness_from_state(
+            AppleWgpuRenderPassEncodingState::ready(TextureTimeFormat::Bgra8Unorm),
+        );
+
+        assert_eq!(report.readiness, WgpuRenderPassEncodingReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert!(report.sampled_binding_ready);
+        assert!(report.render_pipeline_ready);
+        assert_eq!(report.access_state, AccessState::WgpuReading);
+        assert_eq!(report.sync_state, CrossApiSyncState::Clean);
+        assert!(report.output_load_op_planned);
+        assert!(report.output_store_op_planned);
+        assert!(!report.supports_cpu_fallback);
+        validate_apple_wgpu_render_pass_encoding_readiness_report(&report).unwrap();
+    }
+
+    #[test]
+    fn render_target_plan_defaults_to_load_and_store() {
+        let plan = Wgpu29RenderTargetPlan::new(TextureTimeFormat::Bgra8Unorm);
+
+        assert_eq!(plan.format, TextureTimeFormat::Bgra8Unorm);
+        assert_eq!(plan.load_policy, WgpuRenderOutputLoadPolicy::Load);
+        assert_eq!(plan.store_policy, WgpuRenderOutputStorePolicy::Store);
+        assert!(render_output_policy_is_supported(&plan));
+        validate_render_target_plan(&plan).unwrap();
+    }
+
+    #[test]
+    fn render_output_policy_mapping_is_explicit() {
+        assert!(matches!(
+            map_render_output_load_policy(WgpuRenderOutputLoadPolicy::Load),
+            Ok(wgpu::LoadOp::Load)
+        ));
+        assert!(matches!(
+            map_render_output_load_policy(WgpuRenderOutputLoadPolicy::ClearTransparent),
+            Err(TextureTimeError::UnsupportedRenderOutputPolicy { .. })
+        ));
+        assert!(matches!(
+            map_render_output_store_policy(WgpuRenderOutputStorePolicy::Store),
+            Ok(wgpu::StoreOp::Store)
+        ));
+    }
+
+    #[test]
+    fn render_pass_encoding_outcome_draws_fullscreen_triangle() {
+        let outcome = successful_render_pass_encoding_outcome();
+
+        assert!(outcome.drew_fullscreen_triangle);
+        assert_eq!(
+            outcome.sampled_binding_group_index,
+            PRIVATE_SAMPLED_BIND_GROUP_INDEX
+        );
+        assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(
+            outcome.access_state_during_encoding,
+            AccessState::WgpuReading
+        );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn render_pass_pipeline_format_must_match_render_target_format() {
+        let binding = successful_sampled_binding_outcome(WgpuSamplerPlan::default());
+        let pipeline =
+            WgpuRenderPipelineOutcome::private_sampled_pipeline(TextureTimeFormat::Bgra8Unorm, 0);
+        let target = Wgpu29RenderTargetPlan::new(TextureTimeFormat::Rgba8Unorm);
+
+        let error = validate_render_pass_package_contract(binding, pipeline, &target).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::WgpuRenderPassEncodingUnavailable {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("color target format")
+        ));
+    }
+
+    #[test]
+    fn render_pass_bind_group_index_is_zero() {
+        let binding = successful_sampled_binding_outcome(WgpuSamplerPlan::default());
+        let pipeline =
+            WgpuRenderPipelineOutcome::private_sampled_pipeline(TextureTimeFormat::Bgra8Unorm, 1);
+        let target = Wgpu29RenderTargetPlan::new(TextureTimeFormat::Bgra8Unorm);
+
+        let error = validate_render_pass_package_contract(binding, pipeline, &target).unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::WgpuRenderPassEncodingUnavailable {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("bind group index 0")
+        ));
+    }
+
+    #[test]
+    fn render_pass_draw_ranges_are_fullscreen_triangle_only() {
+        assert_eq!(PRIVATE_FULLSCREEN_TRIANGLE_VERTEX_START, 0);
+        assert_eq!(PRIVATE_FULLSCREEN_TRIANGLE_VERTEX_END, 3);
+        assert_eq!(PRIVATE_FULLSCREEN_TRIANGLE_INSTANCE_START, 0);
+        assert_eq!(PRIVATE_FULLSCREEN_TRIANGLE_INSTANCE_END, 1);
+    }
+
+    #[test]
+    fn render_pass_encoding_contract_does_not_mutate_sync_state() {
+        let binding = successful_sampled_binding_outcome(WgpuSamplerPlan::default());
+        let pipeline =
+            WgpuRenderPipelineOutcome::private_sampled_pipeline(TextureTimeFormat::Bgra8Unorm, 0);
+        let target = Wgpu29RenderTargetPlan::new(TextureTimeFormat::Bgra8Unorm);
+
+        validate_render_pass_package_contract(binding, pipeline, &target).unwrap();
+        let outcome = successful_render_pass_encoding_outcome();
+
+        assert_eq!(binding.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
+    }
+
     #[cfg(feature = "apple-gl-gleam")]
     #[test]
     fn gl_client_wait_result_mapping_is_explicit() {
@@ -2907,10 +3342,14 @@ mod tests {
         let shader_module_token = ["create_shader", "_module"].concat();
         let command_encoder_token = ["create_command", "_encoder"].concat();
         let render_pass_begin_token = ["begin_render", "_pass"].concat();
+        let set_pipeline_token = [".set", "_pipeline("].concat();
+        let set_bind_group_token = [".set_bind", "_group("].concat();
         let draw_token = [".", "draw("].concat();
-        let draw_indexed_token = [".", "draw_indexed("].concat();
+        let indexed_draw_token = [".", "draw", "_indexed("].concat();
         let queue_submit_token = ["Queue::", "submit"].concat();
         let method_submit_token = [".", "submit("].concat();
+        let surface_acquire_token = ["get_current", "_texture"].concat();
+        let present_token = [".", "present("].concat();
         let copy_to_buffer_token = ["copy_texture", "_to_buffer"].concat();
         let copy_to_texture_token = ["copy_texture", "_to_texture"].concat();
         let buffer_to_texture_copy_token = ["copy_buffer", "_to_texture"].concat();
@@ -2948,10 +3387,14 @@ mod tests {
             shader_module_token.clone(),
             command_encoder_token.clone(),
             render_pass_begin_token.clone(),
+            set_pipeline_token.clone(),
+            set_bind_group_token.clone(),
             draw_token.clone(),
-            draw_indexed_token.clone(),
+            indexed_draw_token.clone(),
             queue_submit_token.clone(),
             method_submit_token.clone(),
+            surface_acquire_token.clone(),
+            present_token.clone(),
             copy_to_buffer_token.clone(),
             copy_to_texture_token.clone(),
             buffer_to_texture_copy_token.clone(),
@@ -2992,13 +3435,17 @@ mod tests {
         assert_eq!(apple_gl.matches(&render_pipeline_token).count(), 1);
         assert_eq!(apple_gl.matches(&pipeline_layout_token).count(), 1);
         assert_eq!(apple_gl.matches(&shader_module_token).count(), 1);
+        assert_eq!(apple_gl.matches(&render_pass_begin_token).count(), 1);
+        assert_eq!(apple_gl.matches(&set_pipeline_token).count(), 1);
+        assert_eq!(apple_gl.matches(&set_bind_group_token).count(), 1);
+        assert_eq!(apple_gl.matches(&draw_token).count(), 1);
         for forbidden in [
             command_encoder_token,
-            render_pass_begin_token,
-            draw_token,
-            draw_indexed_token,
+            indexed_draw_token,
             queue_submit_token,
             method_submit_token,
+            surface_acquire_token,
+            present_token,
             copy_to_buffer_token,
             copy_to_texture_token,
             buffer_to_texture_copy_token,
@@ -3039,10 +3486,14 @@ mod tests {
                 ["wgpu", "::BindGroup"].concat(),
                 ["wgpu", "::Sampler"].concat(),
                 ["wgpu", "::RenderPipeline"].concat(),
+                ["wgpu", "::CommandEncoder"].concat(),
+                ["wgpu", "::RenderPass"].concat(),
                 ["wgpu", "::PipelineLayout"].concat(),
                 ["wgpu", "::ShaderModule"].concat(),
                 ["pub fn ", "bind_group"].concat(),
                 ["pub fn ", "render_pipeline"].concat(),
+                ["pub fn ", "command_encoder"].concat(),
+                ["pub fn ", "render_pass"].concat(),
                 ["pub fn ", "pipeline_layout"].concat(),
                 ["pub fn ", "shader_module"].concat(),
                 ["pub fn ", "texture_view"].concat(),

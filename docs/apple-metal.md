@@ -77,6 +77,12 @@ pipeline layout, and render pipeline that match the Phase 18 bind group
 contract. It does not create command encoders, render passes, draw calls, queue
 submissions, presentation, or public wgpu accessors.
 
+Phase 20 adds private render pass encoding described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md). It records a fullscreen-triangle draw
+into a caller-provided CommandEncoder and caller-provided output TextureView.
+It does not create command encoders, submit queues, present surfaces, or expose
+public wgpu accessors.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -92,8 +98,9 @@ Construction step state:
 11. Private wgpu read lease / TextureView - implemented internally
 12. Private sampled bind group package - implemented internally
 13. Private sampled render pipeline package - implemented internally
-14. Render pass / compositor integration - future
-15. Public SharedTexture API - future
+14. Private render pass encoding into caller-provided output view - implemented internally
+15. Command submission / compositor integration - future
+16. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 
