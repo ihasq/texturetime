@@ -145,3 +145,30 @@ It does not create a usable SharedTexture.
 
 AccessTracker models CPU-side API access ordering. It does not create fences,
 semaphores, command buffers, native handles, GL objects, or wgpu resources.
+
+Backend implementation boundaries are described in
+[backend-contract.md](backend-contract.md).
+
+## Phase 6 backend contract flow
+
+```text
+Wgpu29BuildPlan
+  |
+  v
+private backend selector
+  |
+  v
+private NativeConstructionPlan
+  |
+  v
+public NativeConstructionPlanDescription
+  |
+  v
+NotImplemented for actual native construction
+```
+
+NativeConstructionPlanDescription is not a resource.
+It only describes which backend-specific construction path would be used later.
+
+A construction description is not runtime capability proof.
+Runtime extension probing is a later phase.

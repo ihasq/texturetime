@@ -1,0 +1,28 @@
+# Backend Contract
+
+Phase 6 defines backend implementation boundaries before native construction is
+implemented.
+
+Backend implementation contract:
+
+- backend modules are private implementation details
+- raw native handles must not appear in public API
+- native resources must be texturetime-owned unless an explicit unsafe escape hatch is designed
+- native resource construction must not happen during dry-run planning
+- GL wrapping and wgpu wrapping are separate lifecycle steps
+- CPU fallback is not allowed
+- AccessTracker models CPU-side access ordering only
+- backend implementations must still implement GPU synchronization
+
+NativeConstructionPlan is crate-private. Public callers may only inspect
+NativeConstructionPlanDescription, which is a dry-run description and not a
+resource.
+
+A construction description is not runtime capability proof. Runtime extension
+probing is a later phase.
+
+Planned implementation order:
+
+1. Metal / IOSurface
+2. Vulkan / external memory fd
+3. Dx12 / D3D11-D3D12 shared handle

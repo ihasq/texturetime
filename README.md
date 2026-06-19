@@ -53,6 +53,8 @@ multiple wgpu type universes.
 ## Safety
 
 Unsafe native interop invariants are documented in [docs/safety.md](docs/safety.md).
+Backend implementation boundaries are documented in
+[docs/backend-contract.md](docs/backend-contract.md).
 Phase 3 defines the boundaries and probes needed before backend-specific
 resource sharing can be implemented.
 

@@ -6,9 +6,11 @@
 //! can perform dry-run planning and temporary HAL access probes, but it does
 //! not create native textures or wrap HAL resources.
 
+mod backend;
+
 use texturetime_core::{
     capabilities_for_backend, plan_interop, plan_synchronization, AccessState, AccessTracker,
-    BackendKind, InteropPlan, PlatformKind, ResourceLifecycle, ResourceOwnership,
+    BackendKind, InteropPath, InteropPlan, PlatformKind, ResourceLifecycle, ResourceOwnership,
     SharedTextureDescriptor, SynchronizationPlan, TextureTimeCapabilities, TextureTimeError,
     TextureTimeFormat, TextureTimeUsage, WgpuAdapter, WgpuReadPermit,
 };
@@ -88,6 +90,54 @@ pub struct Wgpu29BuildPlan {
     pub synchronization: SynchronizationPlan,
     /// Initial CPU-side access state for the plan.
     pub access_state: AccessState,
+}
+
+impl Wgpu29BuildPlan {
+    /// Describes the backend-specific native construction path for this plan.
+    ///
+    /// This returns a dry-run description only. It does not allocate native
+    /// resources, import or export external memory, wrap GL objects, or create
+    /// wgpu textures.
+    pub fn describe_native_construction(
+        &self,
+    ) -> Result<NativeConstructionPlanDescription, TextureTimeError> {
+        backend::describe_native_construction_for_plan(self).map(Into::into)
+    }
+}
+
+/// Public dry-run description of the planned backend construction path.
+///
+/// This is not a resource and contains no native handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeConstructionPlanDescription {
+    /// Backend that would be used by a later native construction phase.
+    pub backend: BackendKind,
+    /// Planned interop path for the backend.
+    pub interop_path: InteropPath,
+    /// Planned resource ownership.
+    pub ownership: ResourceOwnership,
+    /// Initial lifecycle state.
+    pub lifecycle: ResourceLifecycle,
+    /// Planned synchronization path.
+    pub synchronization: SynchronizationPlan,
+    /// Whether a later phase must wrap the resource for GL writes.
+    pub requires_gl_wrap: bool,
+    /// Whether a later phase must wrap the resource for wgpu reads.
+    pub requires_wgpu_wrap: bool,
+}
+
+impl From<backend::NativeConstructionPlan> for NativeConstructionPlanDescription {
+    fn from(plan: backend::NativeConstructionPlan) -> Self {
+        Self {
+            backend: plan.backend,
+            interop_path: plan.interop_path,
+            ownership: plan.ownership,
+            lifecycle: plan.initial_lifecycle,
+            synchronization: plan.synchronization,
+            requires_gl_wrap: plan.requires_gl_wrap,
+            requires_wgpu_wrap: plan.requires_wgpu_wrap,
+        }
+    }
 }
 
 impl<'a> Wgpu29Adapter<'a> {
@@ -400,6 +450,22 @@ mod tests {
         assert!(!plan.synchronization.supports_cpu_fallback);
     }
 
+    fn assert_construction_description_contract(
+        description: &NativeConstructionPlanDescription,
+        expected_backend: BackendKind,
+        expected_path: InteropPath,
+        expected_sync_path: texturetime_core::SynchronizationPath,
+    ) {
+        assert_eq!(description.backend, expected_backend);
+        assert_eq!(description.interop_path, expected_path);
+        assert_eq!(description.ownership, ResourceOwnership::TextureTimeOwned);
+        assert_eq!(description.lifecycle, ResourceLifecycle::Planned);
+        assert_eq!(description.synchronization.path, expected_sync_path);
+        assert!(!description.synchronization.supports_cpu_fallback);
+        assert!(description.requires_gl_wrap);
+        assert!(description.requires_wgpu_wrap);
+    }
+
     #[test]
     fn vulkan_maps_to_texturetime_vulkan() {
         assert_eq!(
@@ -570,6 +636,14 @@ mod tests {
             &plan,
             texturetime_core::SynchronizationPath::VulkanExternalSemaphoreFd,
         );
+
+        let construction = plan.describe_native_construction().unwrap();
+        assert_construction_description_contract(
+            &construction,
+            BackendKind::Vulkan,
+            InteropPath::VulkanExternalMemoryFd,
+            texturetime_core::SynchronizationPath::VulkanExternalSemaphoreFd,
+        );
     }
 
     #[test]
@@ -589,6 +663,14 @@ mod tests {
         assert!(!plan.interop.supports_cpu_fallback);
         assert_successful_plan_contract(
             &plan,
+            texturetime_core::SynchronizationPath::Dx12SharedFence,
+        );
+
+        let construction = plan.describe_native_construction().unwrap();
+        assert_construction_description_contract(
+            &construction,
+            BackendKind::Dx12,
+            InteropPath::Dx12D3D11SharedHandle,
             texturetime_core::SynchronizationPath::Dx12SharedFence,
         );
     }
@@ -612,6 +694,58 @@ mod tests {
             &plan,
             texturetime_core::SynchronizationPath::MetalBackendBoundary,
         );
+
+        let construction = plan.describe_native_construction().unwrap();
+        assert_construction_description_contract(
+            &construction,
+            BackendKind::Metal,
+            InteropPath::MetalIoSurface,
+            texturetime_core::SynchronizationPath::MetalBackendBoundary,
+        );
+    }
+
+    #[test]
+    fn mismatched_backend_path_has_no_construction_description() {
+        let mut plan = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Vulkan,
+            PlatformKind::Linux,
+            hal_report(BackendKind::Vulkan, true),
+        )
+        .unwrap();
+        plan.interop.path = InteropPath::MetalIoSurface;
+
+        let error = plan.describe_native_construction().unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InteropPlanUnavailable {
+                backend: BackendKind::Vulkan,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn unsupported_backend_has_no_construction_description() {
+        let mut plan = plan_shared_texture_from_parts(
+            &shared_descriptor(),
+            BackendKind::Vulkan,
+            PlatformKind::Linux,
+            hal_report(BackendKind::Vulkan, true),
+        )
+        .unwrap();
+        plan.interop.backend = BackendKind::Unknown;
+
+        let error = plan.describe_native_construction().unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InteropPlanUnavailable {
+                backend: BackendKind::Unknown,
+                ..
+            }
+        ));
     }
 
     #[test]

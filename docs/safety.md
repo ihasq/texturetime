@@ -62,3 +62,12 @@ AccessTracker is not a substitute for GPU synchronization.
 It only models CPU-side API access ordering.
 Backend implementations must still perform the required GPU signal/wait
 operations.
+
+## Backend module invariant
+
+Raw native handles are implementation details.
+They must not cross the public API boundary unless a future explicitly unsafe
+API is designed and documented.
+
+The construction description step must not allocate native resources.
+It is safe to call during capability probing and dry-run planning.
