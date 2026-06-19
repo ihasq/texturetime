@@ -100,6 +100,13 @@ surface presentation.
 Render pass encoding must not detach private bind groups or texture views from
 their read lease.
 
+Backend-private command submission may use caller-provided queues and output
+views. Submission must remain separated from surface acquisition and
+presentation.
+
+If a backend submits GPU reads from the shared resource, it must prevent GL
+writes until completion is proven.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in

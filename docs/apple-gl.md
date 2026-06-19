@@ -192,3 +192,16 @@ CommandEncoder and caller-provided output TextureView.
 
 Phase 20 does not create a command encoder, submit a queue, present a surface,
 perform CPU readback, or expose wgpu objects publicly.
+
+## Private wgpu submission completion
+
+Phase 21 protects future GL writes by marking the resource
+WgpuReadPendingGlSync while the submitted wgpu read pass may still be
+executing.
+
+A GL producer must not write again until the backend has returned the resource
+to Clean.
+
+This does not change the GL target, blit, or GL-to-wgpu synchronization path.
+It only records and submits the private wgpu sampling pass and waits for
+completion.

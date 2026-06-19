@@ -83,6 +83,12 @@ into a caller-provided CommandEncoder and caller-provided output TextureView.
 It does not create command encoders, submit queues, present surfaces, or expose
 public wgpu accessors.
 
+Phase 21 adds private command submission and blocking completion described in
+[apple-wgpu-wrap.md](apple-wgpu-wrap.md). It creates a backend-private command
+encoder, encodes the private render pass, submits the command buffer to a
+caller-provided Queue, and waits for completion. It does not acquire or present
+surfaces, read back pixels, or expose public wgpu accessors.
+
 Construction step state:
 
 1. Allocate IOSurface - implemented internally
@@ -99,8 +105,9 @@ Construction step state:
 12. Private sampled bind group package - implemented internally
 13. Private sampled render pipeline package - implemented internally
 14. Private render pass encoding into caller-provided output view - implemented internally
-15. Command submission / compositor integration - future
-16. Public SharedTexture API - future
+15. Private command submission and blocking completion - implemented internally
+16. Surface acquisition / present integration - future
+17. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

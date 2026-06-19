@@ -9,12 +9,14 @@ use texturetime_core::{
     CrossApiSyncState, CrossApiSyncWaitConfig, CrossApiSynchronizationDirection, GlBlitFilter,
     GlRect, GlWriteOutcome, GlWriteTargetReadiness, GlWriteTargetReadinessReport, InteropPath,
     PlatformKind, ResourceInitialization, ResourceLifecycle, ResourceOwnership, TextureTimeError,
-    TextureTimeFormat, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness, WgpuReadLeaseReadinessReport,
-    WgpuReadPermit, WgpuRenderOutputLoadPolicy, WgpuRenderOutputStorePolicy,
-    WgpuRenderPassEncodingOutcome, WgpuRenderPassEncodingReadiness,
+    TextureTimeFormat, WgpuCommandSubmissionOutcome, WgpuCommandSubmissionReadiness,
+    WgpuCommandSubmissionReadinessReport, WgpuReadLeaseOutcome, WgpuReadLeaseReadiness,
+    WgpuReadLeaseReadinessReport, WgpuReadPermit, WgpuRenderOutputLoadPolicy,
+    WgpuRenderOutputStorePolicy, WgpuRenderPassEncodingOutcome, WgpuRenderPassEncodingReadiness,
     WgpuRenderPassEncodingReadinessReport, WgpuRenderPipelineOutcome, WgpuRenderPipelineReadiness,
     WgpuRenderPipelineReadinessReport, WgpuSampledBindingOutcome, WgpuSampledBindingReadiness,
-    WgpuSampledBindingReadinessReport, WgpuSamplerFilter, WgpuSamplerPlan,
+    WgpuSampledBindingReadinessReport, WgpuSamplerFilter, WgpuSamplerPlan, WgpuSubmissionStrategy,
+    WgpuSubmissionWaitConfig,
 };
 
 use super::metal::AppleWgpuTextureInspection;
@@ -353,12 +355,46 @@ impl AppleWgpuRenderPassEncodingState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppleWgpuCommandSubmissionState {
+    sampled_binding_ready: bool,
+    render_pipeline_ready: bool,
+    render_pass_encoding_ready: bool,
+    output_view_provided: bool,
+    queue_provided: bool,
+    sync_state: CrossApiSyncState,
+    access_state: AccessState,
+    strategy: WgpuSubmissionStrategy,
+}
+
+impl AppleWgpuCommandSubmissionState {
+    fn ready() -> Self {
+        Self {
+            sampled_binding_ready: true,
+            render_pipeline_ready: true,
+            render_pass_encoding_ready: true,
+            output_view_provided: true,
+            queue_provided: true,
+            sync_state: CrossApiSyncState::Clean,
+            access_state: AccessState::WgpuReading,
+            strategy: WgpuSubmissionStrategy::BlockingDevicePoll,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AppleGlClientWaitResult {
     AlreadySignaled,
     ConditionSatisfied,
     TimeoutExpired,
     WaitFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AppleWgpuSubmissionCompletion {
+    Completed,
+    TimedOut,
+    Failed,
 }
 
 fn validate_gl_blit_preconditions(
@@ -934,6 +970,165 @@ const fn successful_render_pass_encoding_outcome() -> WgpuRenderPassEncodingOutc
     )
 }
 
+fn validate_wgpu_submission_wait_config(
+    config: WgpuSubmissionWaitConfig,
+) -> Result<(), TextureTimeError> {
+    config.validate()
+}
+
+fn evaluate_apple_wgpu_command_submission_readiness_from_state(
+    state: AppleWgpuCommandSubmissionState,
+) -> WgpuCommandSubmissionReadinessReport {
+    let ready = state.sampled_binding_ready
+        && state.render_pipeline_ready
+        && state.render_pass_encoding_ready
+        && state.output_view_provided
+        && state.queue_provided
+        && state.sync_state == CrossApiSyncState::Clean
+        && state.access_state == AccessState::WgpuReading
+        && state.strategy == WgpuSubmissionStrategy::BlockingDevicePoll;
+    let readiness = if ready {
+        WgpuCommandSubmissionReadiness::Ready
+    } else {
+        WgpuCommandSubmissionReadiness::NotReady
+    };
+
+    WgpuCommandSubmissionReadinessReport::new(
+        readiness,
+        BackendKind::Metal,
+        state.sampled_binding_ready,
+        state.render_pipeline_ready,
+        state.render_pass_encoding_ready,
+        state.output_view_provided,
+        state.queue_provided,
+        state.sync_state,
+        state.access_state,
+        state.strategy,
+    )
+}
+
+fn validate_apple_wgpu_command_submission_readiness_report(
+    report: &WgpuCommandSubmissionReadinessReport,
+) -> Result<(), TextureTimeError> {
+    if report.readiness != WgpuCommandSubmissionReadiness::Ready {
+        return Err(TextureTimeError::WgpuCommandSubmissionUnavailable {
+            backend: report.backend,
+            reason: "private command submission requires Ready preflight",
+        });
+    }
+
+    if report.supports_cpu_fallback {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private command submission must not enable CPU fallback",
+        });
+    }
+
+    Ok(())
+}
+
+fn command_submission_state_from_packages(
+    target_sync_state: CrossApiSyncState,
+    binding_outcome: WgpuSampledBindingOutcome,
+    pipeline_outcome: WgpuRenderPipelineOutcome,
+    render_pass_outcome: WgpuRenderPassEncodingOutcome,
+) -> AppleWgpuCommandSubmissionState {
+    AppleWgpuCommandSubmissionState {
+        sampled_binding_ready: binding_outcome.access_state_during_binding
+            == AccessState::WgpuReading
+            && binding_outcome.sync_state == CrossApiSyncState::Clean
+            && !binding_outcome.supports_cpu_fallback,
+        render_pipeline_ready: pipeline_outcome.sampled_binding_group_index
+            == PRIVATE_SAMPLED_BIND_GROUP_INDEX
+            && !pipeline_outcome.supports_cpu_fallback,
+        render_pass_encoding_ready: render_pass_outcome.drew_fullscreen_triangle
+            && render_pass_outcome.sampled_binding_group_index == PRIVATE_SAMPLED_BIND_GROUP_INDEX
+            && render_pass_outcome.sync_state == CrossApiSyncState::Clean
+            && render_pass_outcome.access_state_during_encoding == AccessState::WgpuReading
+            && !render_pass_outcome.supports_cpu_fallback,
+        output_view_provided: true,
+        queue_provided: true,
+        sync_state: target_sync_state,
+        access_state: binding_outcome.access_state_during_binding,
+        strategy: WgpuSubmissionStrategy::BlockingDevicePoll,
+    }
+}
+
+fn validate_wgpu_command_submission_contract(
+    target_sync_state: CrossApiSyncState,
+    binding_outcome: WgpuSampledBindingOutcome,
+    pipeline_outcome: WgpuRenderPipelineOutcome,
+    render_pass_outcome: WgpuRenderPassEncodingOutcome,
+) -> Result<(), TextureTimeError> {
+    if target_sync_state != CrossApiSyncState::Clean
+        || binding_outcome.sync_state != CrossApiSyncState::Clean
+        || render_pass_outcome.sync_state != CrossApiSyncState::Clean
+    {
+        return Err(TextureTimeError::WgpuCommandSubmissionUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private command submission requires Clean synchronization state",
+        });
+    }
+
+    if binding_outcome.access_state_during_binding != AccessState::WgpuReading
+        || render_pass_outcome.access_state_during_encoding != AccessState::WgpuReading
+    {
+        return Err(TextureTimeError::WgpuCommandSubmissionUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private command submission requires WgpuReading access",
+        });
+    }
+
+    if binding_outcome.supports_cpu_fallback
+        || pipeline_outcome.supports_cpu_fallback
+        || render_pass_outcome.supports_cpu_fallback
+    {
+        return Err(TextureTimeError::UnsafeInvariantViolation {
+            invariant: "private command submission must not enable CPU fallback",
+        });
+    }
+
+    let state = command_submission_state_from_packages(
+        target_sync_state,
+        binding_outcome,
+        pipeline_outcome,
+        render_pass_outcome,
+    );
+    let report = evaluate_apple_wgpu_command_submission_readiness_from_state(state);
+    validate_apple_wgpu_command_submission_readiness_report(&report)
+}
+
+fn mark_wgpu_read_submission_pending(state: &mut AppleGlWriteTargetState) {
+    state.sync_state = CrossApiSyncState::WgpuReadPendingGlSync;
+}
+
+fn apply_wgpu_submission_completion_state(
+    state: &mut AppleGlWriteTargetState,
+    previous_sync_state: CrossApiSyncState,
+    completion: AppleWgpuSubmissionCompletion,
+    config: WgpuSubmissionWaitConfig,
+) -> Result<WgpuCommandSubmissionOutcome, TextureTimeError> {
+    match completion {
+        AppleWgpuSubmissionCompletion::Completed => {
+            state.sync_state = CrossApiSyncState::Clean;
+            Ok(WgpuCommandSubmissionOutcome::blocking_device_poll_success(
+                previous_sync_state,
+            ))
+        }
+        AppleWgpuSubmissionCompletion::TimedOut => {
+            Err(TextureTimeError::WgpuCommandSubmissionTimedOut {
+                backend: BackendKind::Metal,
+                timeout_ns: config.timeout_ns,
+            })
+        }
+        AppleWgpuSubmissionCompletion::Failed => {
+            Err(TextureTimeError::WgpuCommandCompletionFailed {
+                backend: BackendKind::Metal,
+                reason: "device poll did not prove completion",
+            })
+        }
+    }
+}
+
 fn map_wgpu_sampler_filter(filter: WgpuSamplerFilter) -> wgpu::FilterMode {
     match filter {
         WgpuSamplerFilter::Nearest => wgpu::FilterMode::Nearest,
@@ -1195,6 +1390,20 @@ impl AppleGlWriteTargetAllocation<'_, '_> {
         let previous_state = self.sync_state;
         self.sync_state = CrossApiSyncState::Clean;
         CrossApiSyncOutcome::macos_gl_to_wgpu_blocking_success(previous_state)
+    }
+
+    fn mark_wgpu_read_submission_pending(&mut self) -> CrossApiSyncState {
+        let previous_state = self.sync_state;
+        self.sync_state = CrossApiSyncState::WgpuReadPendingGlSync;
+        previous_state
+    }
+
+    fn record_successful_wgpu_submission_completion(
+        &mut self,
+        previous_sync_state: CrossApiSyncState,
+    ) -> WgpuCommandSubmissionOutcome {
+        self.sync_state = CrossApiSyncState::Clean;
+        WgpuCommandSubmissionOutcome::blocking_device_poll_success(previous_sync_state)
     }
 }
 
@@ -2252,6 +2461,80 @@ pub(crate) fn encode_private_sampled_texture_render_pass_for_macos_target<T>(
     Ok(successful_render_pass_encoding_outcome())
 }
 
+#[cfg(all(target_os = "macos", feature = "apple-gl-gleam"))]
+pub(crate) fn submit_private_sampled_render_pass_for_macos_target<T>(
+    adapter: &crate::Wgpu29Adapter<'_>,
+    queue: &wgpu::Queue,
+    output_view: &wgpu::TextureView,
+    binding_package: &AppleWgpuSampledBindingPackage<
+        '_,
+        T,
+        wgpu::BindGroupLayout,
+        wgpu::Sampler,
+        wgpu::BindGroup,
+        wgpu::TextureView,
+    >,
+    pipeline_package: &AppleWgpuSamplingPipelinePackage,
+    target: &mut AppleGlWriteTargetAllocation<'_, '_>,
+    target_plan: Wgpu29RenderTargetPlan,
+    wait_config: WgpuSubmissionWaitConfig,
+) -> Result<WgpuCommandSubmissionOutcome, TextureTimeError> {
+    validate_wgpu_submission_wait_config(wait_config)?;
+    if target.sync_state != CrossApiSyncState::Clean {
+        return Err(TextureTimeError::WgpuCommandSubmissionUnavailable {
+            backend: BackendKind::Metal,
+            reason: "private command submission requires Clean synchronization state",
+        });
+    }
+
+    let mut encoder = adapter
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("texturetime private sampled render pass encoder"),
+        });
+
+    let render_pass_outcome = encode_private_sampled_texture_render_pass_for_macos_target(
+        &mut encoder,
+        output_view,
+        binding_package,
+        pipeline_package,
+        target_plan,
+    )?;
+    validate_wgpu_command_submission_contract(
+        target.sync_state,
+        binding_package.outcome(),
+        pipeline_package.outcome,
+        render_pass_outcome,
+    )?;
+
+    let command_buffer = encoder.finish();
+    let previous_sync_state = target.mark_wgpu_read_submission_pending();
+    let submission_index = queue.submit(Some(command_buffer));
+    let timeout = std::time::Duration::from_nanos(wait_config.timeout_ns);
+    let poll_result = adapter.device().poll(wgpu::PollType::Wait {
+        submission_index: Some(submission_index),
+        timeout: Some(timeout),
+    });
+
+    match poll_result {
+        Ok(status) if status.wait_finished() => {
+            Ok(target.record_successful_wgpu_submission_completion(previous_sync_state))
+        }
+        Ok(_) => Err(TextureTimeError::WgpuCommandCompletionFailed {
+            backend: BackendKind::Metal,
+            reason: "device poll returned without completion proof",
+        }),
+        Err(wgpu::PollError::Timeout) => Err(TextureTimeError::WgpuCommandSubmissionTimedOut {
+            backend: BackendKind::Metal,
+            timeout_ns: wait_config.timeout_ns,
+        }),
+        Err(_) => Err(TextureTimeError::WgpuCommandCompletionFailed {
+            backend: BackendKind::Metal,
+            reason: "device poll failed",
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3274,6 +3557,189 @@ mod tests {
         assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
     }
 
+    #[test]
+    fn command_submission_wait_config_rejects_zero_timeout() {
+        let error =
+            validate_wgpu_submission_wait_config(WgpuSubmissionWaitConfig { timeout_ns: 0 })
+                .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidWgpuSubmissionConfig { reason }
+                if reason.contains("greater than zero")
+        ));
+    }
+
+    #[test]
+    fn command_submission_readiness_is_not_ready_without_render_pass_encoding() {
+        let mut state = AppleWgpuCommandSubmissionState::ready();
+        state.render_pass_encoding_ready = false;
+
+        let report = evaluate_apple_wgpu_command_submission_readiness_from_state(state);
+
+        assert_eq!(report.readiness, WgpuCommandSubmissionReadiness::NotReady);
+        assert!(!report.render_pass_encoding_ready);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn command_submission_readiness_is_ready_for_valid_private_inputs() {
+        let report = evaluate_apple_wgpu_command_submission_readiness_from_state(
+            AppleWgpuCommandSubmissionState::ready(),
+        );
+
+        assert_eq!(report.readiness, WgpuCommandSubmissionReadiness::Ready);
+        assert_eq!(report.backend, BackendKind::Metal);
+        assert!(report.sampled_binding_ready);
+        assert!(report.render_pipeline_ready);
+        assert!(report.render_pass_encoding_ready);
+        assert!(report.output_view_provided);
+        assert!(report.queue_provided);
+        assert_eq!(report.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(report.access_state, AccessState::WgpuReading);
+        assert_eq!(report.strategy, WgpuSubmissionStrategy::BlockingDevicePoll);
+        assert!(!report.supports_cpu_fallback);
+        validate_apple_wgpu_command_submission_readiness_report(&report).unwrap();
+    }
+
+    #[test]
+    fn command_submission_outcome_success_returns_clean_state() {
+        let mut state = AppleGlWriteTargetState {
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::Clean,
+        };
+        let previous = state.sync_state;
+        mark_wgpu_read_submission_pending(&mut state);
+        assert_eq!(state.sync_state, CrossApiSyncState::WgpuReadPendingGlSync);
+
+        let outcome = apply_wgpu_submission_completion_state(
+            &mut state,
+            previous,
+            AppleWgpuSubmissionCompletion::Completed,
+            WgpuSubmissionWaitConfig::default(),
+        )
+        .unwrap();
+
+        assert_eq!(state.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.strategy, WgpuSubmissionStrategy::BlockingDevicePoll);
+        assert!(outcome.submitted);
+        assert!(outcome.waited_for_completion);
+        assert_eq!(outcome.previous_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.next_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(
+            outcome.access_state_during_submission,
+            AccessState::WgpuReading
+        );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn command_submission_timeout_leaves_wgpu_read_pending_gl_sync() {
+        let mut state = AppleGlWriteTargetState {
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::WgpuReadPendingGlSync,
+        };
+
+        let error = apply_wgpu_submission_completion_state(
+            &mut state,
+            CrossApiSyncState::Clean,
+            AppleWgpuSubmissionCompletion::TimedOut,
+            WgpuSubmissionWaitConfig { timeout_ns: 7 },
+        )
+        .unwrap_err();
+
+        assert_eq!(state.sync_state, CrossApiSyncState::WgpuReadPendingGlSync);
+        assert!(matches!(
+            error,
+            TextureTimeError::WgpuCommandSubmissionTimedOut {
+                backend: BackendKind::Metal,
+                timeout_ns: 7
+            }
+        ));
+    }
+
+    #[test]
+    fn command_submission_wait_failure_leaves_wgpu_read_pending_gl_sync() {
+        let mut state = AppleGlWriteTargetState {
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::WgpuReadPendingGlSync,
+        };
+
+        let error = apply_wgpu_submission_completion_state(
+            &mut state,
+            CrossApiSyncState::Clean,
+            AppleWgpuSubmissionCompletion::Failed,
+            WgpuSubmissionWaitConfig::default(),
+        )
+        .unwrap_err();
+
+        assert_eq!(state.sync_state, CrossApiSyncState::WgpuReadPendingGlSync);
+        assert!(matches!(
+            error,
+            TextureTimeError::WgpuCommandCompletionFailed {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("completion")
+        ));
+    }
+
+    #[test]
+    fn gl_write_is_rejected_while_wgpu_read_is_pending_gl_sync() {
+        let state = AppleGlWriteTargetState {
+            lifecycle: ResourceLifecycle::WrappedForGl,
+            ownership: ResourceOwnership::TextureTimeOwned,
+            initialization: ResourceInitialization::Initialized,
+            sync_state: CrossApiSyncState::WgpuReadPendingGlSync,
+        };
+
+        let error = validate_gl_blit_preconditions(
+            state,
+            GlRect {
+                x0: 0,
+                y0: 0,
+                x1: 1,
+                y1: 1,
+            },
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::SynchronizationRequired {
+                backend: BackendKind::Metal,
+                reason
+            } if reason.contains("pending")
+        ));
+    }
+
+    #[test]
+    fn sampled_binding_package_lifetime_is_modeled_through_submission() {
+        let tracker = AccessTracker::new();
+        let target = ();
+        let package = test_sampled_binding_package(&target, &tracker);
+        assert_eq!(tracker.state(), AccessState::WgpuReading);
+
+        let pipeline =
+            WgpuRenderPipelineOutcome::private_sampled_pipeline(TextureTimeFormat::Bgra8Unorm, 0);
+        let render_pass = successful_render_pass_encoding_outcome();
+        validate_wgpu_command_submission_contract(
+            CrossApiSyncState::Clean,
+            package.outcome(),
+            pipeline,
+            render_pass,
+        )
+        .unwrap();
+
+        drop(package);
+        assert_eq!(tracker.state(), AccessState::Idle);
+    }
+
     #[cfg(feature = "apple-gl-gleam")]
     #[test]
     fn gl_client_wait_result_mapping_is_explicit() {
@@ -3341,6 +3807,8 @@ mod tests {
         let pipeline_layout_token = ["create_pipeline", "_layout"].concat();
         let shader_module_token = ["create_shader", "_module"].concat();
         let command_encoder_token = ["create_command", "_encoder"].concat();
+        let command_encoder_finish_token = [".", "finish("].concat();
+        let device_poll_token = [".", "poll("].concat();
         let render_pass_begin_token = ["begin_render", "_pass"].concat();
         let set_pipeline_token = [".set", "_pipeline("].concat();
         let set_bind_group_token = [".set_bind", "_group("].concat();
@@ -3353,6 +3821,10 @@ mod tests {
         let copy_to_buffer_token = ["copy_texture", "_to_buffer"].concat();
         let copy_to_texture_token = ["copy_texture", "_to_texture"].concat();
         let buffer_to_texture_copy_token = ["copy_buffer", "_to_texture"].concat();
+        let write_tex_path_token = ["write", "_texture"].concat();
+        let write_buf_path_token = ["write", "_buffer"].concat();
+        let bundle_path_token = ["render", "_bundle"].concat();
+        let indirect_draw_token = ["draw", "_indirect"].concat();
         let async_map_token = ["map", "_async"].concat();
         let non_gl_target_sources = [
             "src/lib.rs",
@@ -3373,7 +3845,6 @@ mod tests {
             [".client", "_wait_sync"].concat(),
             [".delete", "_sync"].concat(),
             [".flush", "("].concat(),
-            [".finish", "("].concat(),
             ["gl", "Finish"].concat(),
             ["gl", "Flush"].concat(),
             ["from_gl", "_texture"].concat(),
@@ -3386,6 +3857,8 @@ mod tests {
             pipeline_layout_token.clone(),
             shader_module_token.clone(),
             command_encoder_token.clone(),
+            command_encoder_finish_token.clone(),
+            device_poll_token.clone(),
             render_pass_begin_token.clone(),
             set_pipeline_token.clone(),
             set_bind_group_token.clone(),
@@ -3398,6 +3871,10 @@ mod tests {
             copy_to_buffer_token.clone(),
             copy_to_texture_token.clone(),
             buffer_to_texture_copy_token.clone(),
+            write_tex_path_token.clone(),
+            write_buf_path_token.clone(),
+            bundle_path_token.clone(),
+            indirect_draw_token.clone(),
             async_map_token.clone(),
         ];
 
@@ -3425,7 +3902,6 @@ mod tests {
         assert!(apple_gl.contains(&[".client", "_wait_sync"].concat()));
         assert!(apple_gl.contains(&[".delete", "_sync"].concat()));
         assert!(!apple_gl.contains(&[".flush", "("].concat()));
-        assert!(!apple_gl.contains(&[".finish", "("].concat()));
         assert!(!apple_gl.contains(&["gl", "Finish"].concat()));
         assert!(!apple_gl.contains(&["gl", "Flush"].concat()));
 
@@ -3435,20 +3911,26 @@ mod tests {
         assert_eq!(apple_gl.matches(&render_pipeline_token).count(), 1);
         assert_eq!(apple_gl.matches(&pipeline_layout_token).count(), 1);
         assert_eq!(apple_gl.matches(&shader_module_token).count(), 1);
+        assert_eq!(apple_gl.matches(&command_encoder_token).count(), 1);
+        assert_eq!(apple_gl.matches(&command_encoder_finish_token).count(), 1);
+        assert_eq!(apple_gl.matches(&method_submit_token).count(), 1);
+        assert_eq!(apple_gl.matches(&device_poll_token).count(), 1);
         assert_eq!(apple_gl.matches(&render_pass_begin_token).count(), 1);
         assert_eq!(apple_gl.matches(&set_pipeline_token).count(), 1);
         assert_eq!(apple_gl.matches(&set_bind_group_token).count(), 1);
         assert_eq!(apple_gl.matches(&draw_token).count(), 1);
         for forbidden in [
-            command_encoder_token,
             indexed_draw_token,
             queue_submit_token,
-            method_submit_token,
             surface_acquire_token,
             present_token,
             copy_to_buffer_token,
             copy_to_texture_token,
             buffer_to_texture_copy_token,
+            write_tex_path_token,
+            write_buf_path_token,
+            bundle_path_token,
+            indirect_draw_token,
             async_map_token,
         ] {
             assert!(!apple_gl.contains(&forbidden));
@@ -3487,12 +3969,18 @@ mod tests {
                 ["wgpu", "::Sampler"].concat(),
                 ["wgpu", "::RenderPipeline"].concat(),
                 ["wgpu", "::CommandEncoder"].concat(),
+                ["wgpu", "::CommandBuffer"].concat(),
+                ["wgpu", "::Queue"].concat(),
+                ["wgpu", "::SubmissionIndex"].concat(),
                 ["wgpu", "::RenderPass"].concat(),
                 ["wgpu", "::PipelineLayout"].concat(),
                 ["wgpu", "::ShaderModule"].concat(),
                 ["pub fn ", "bind_group"].concat(),
                 ["pub fn ", "render_pipeline"].concat(),
                 ["pub fn ", "command_encoder"].concat(),
+                ["pub fn ", "command_buffer"].concat(),
+                ["pub fn ", "queue"].concat(),
+                ["pub fn ", "submission"].concat(),
                 ["pub fn ", "render_pass"].concat(),
                 ["pub fn ", "pipeline_layout"].concat(),
                 ["pub fn ", "shader_module"].concat(),

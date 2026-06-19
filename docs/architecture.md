@@ -552,3 +552,41 @@ Phase 20 records only backend-private render pass commands into caller-owned
 wgpu objects. It does not create a command encoder, submit a queue, present a
 surface, read back data, or expose render pass, pipeline, bind group, texture
 view, or texture handles through the public API.
+
+## Phase 21 private command submission flow
+
+```text
+private AppleWgpuSampledBindingPackage holding WgpuReadPermit
+  |
+  v
+private AppleWgpuSamplingPipelinePackage
+  |
+  v
+caller-provided output wgpu::TextureView
+  |
+  v
+caller-provided wgpu::Queue
+  |
+  v
+create private command encoder
+  |
+  v
+encode private sampled render pass
+  |
+  v
+finish command buffer and mark WgpuReadPendingGlSync
+  |
+  v
+submit to caller-provided queue
+  |
+  v
+Device::poll(PollType::Wait) with finite timeout
+  |
+  v
+Clean after completion, or WgpuReadPendingGlSync on timeout/failure
+```
+
+Phase 21 submits only backend-private commands to a caller-provided queue and
+waits for completion with a blocking Device::poll path. It does not acquire a
+surface texture, present, read back data, or expose queue, command buffer,
+pipeline, bind group, texture view, or texture handles through the public API.

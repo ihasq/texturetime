@@ -184,3 +184,19 @@ Phase 20 does not own or create the final presentation target.
 Render pass encoding only records commands into the caller-provided encoder.
 It does not execute the command buffer; queue submission remains a future
 compositor integration phase.
+
+## Phase 21 Private Command Submission and Completion
+
+Phase 21 creates a private command encoder, encodes the private sampled render
+pass, finishes the command buffer, submits it to a caller-provided Queue, and
+blocks until the submission completes.
+
+This is a correctness-first blocking submission path.
+It is not CPU readback.
+It is not an optimized asynchronous frame protocol.
+It does not acquire or present a surface texture.
+It does not expose any wgpu objects publicly.
+
+During submission, the resource enters WgpuReadPendingGlSync.
+Only after Device::poll confirms completion may the backend return the state to
+Clean.

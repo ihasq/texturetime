@@ -221,3 +221,15 @@ The command buffer is not executed until a future caller submits it.
 
 The output view is caller-owned.
 texturetime does not present, own, or read back the output target in Phase 20.
+
+## wgpu submission invariant
+
+After commands that sample the private IOSurface-backed texture are submitted,
+the resource must be treated as WgpuReadPendingGlSync until submission
+completion is proven.
+
+The sampled binding package and its read lease must remain alive until
+completion is proven. Otherwise GL writes could overlap with GPU reads.
+
+Blocking Device::poll is a correctness-first completion proof.
+It may stall the CPU, but it does not read texture contents back to the CPU.

@@ -641,6 +641,115 @@ pub enum WgpuRenderOutputStorePolicy {
     Store,
 }
 
+/// Strategy used by backend-private wgpu command submission.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuSubmissionStrategy {
+    /// Submit commands and block with `Device::poll` until completion is
+    /// proven.
+    BlockingDevicePoll,
+    /// No submission strategy has been selected.
+    NotPlanned,
+}
+
+/// Finite timeout for backend-private wgpu submission completion waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgpuSubmissionWaitConfig {
+    /// Timeout in nanoseconds. Zero is invalid.
+    pub timeout_ns: u64,
+}
+
+impl Default for WgpuSubmissionWaitConfig {
+    fn default() -> Self {
+        Self {
+            timeout_ns: 1_000_000_000,
+        }
+    }
+}
+
+impl WgpuSubmissionWaitConfig {
+    /// Validates that the submission wait has a finite nonzero timeout.
+    pub fn validate(&self) -> Result<(), TextureTimeError> {
+        if self.timeout_ns == 0 {
+            Err(TextureTimeError::InvalidWgpuSubmissionConfig {
+                reason: "wgpu submission wait timeout must be greater than zero",
+            })
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Whether backend-private wgpu command submission can be performed.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WgpuCommandSubmissionReadiness {
+    /// All preflight requirements for private command submission have been
+    /// satisfied.
+    Ready,
+    /// One or more command submission requirements are not yet satisfied.
+    NotReady,
+}
+
+/// Backend-neutral report for private wgpu command submission preflight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgpuCommandSubmissionReadinessReport {
+    /// Overall readiness after evaluating all command submission inputs.
+    pub readiness: WgpuCommandSubmissionReadiness,
+    /// Backend being evaluated.
+    pub backend: BackendKind,
+    /// Whether private sampled binding package preflight is ready.
+    pub sampled_binding_ready: bool,
+    /// Whether private render pipeline package preflight is ready.
+    pub render_pipeline_ready: bool,
+    /// Whether private render pass encoding preflight is ready.
+    pub render_pass_encoding_ready: bool,
+    /// Whether a caller-provided output view is available.
+    pub output_view_provided: bool,
+    /// Whether a caller-provided queue is available.
+    pub queue_provided: bool,
+    /// Cross-API synchronization state before submission.
+    pub sync_state: CrossApiSyncState,
+    /// CPU-side access state while the sampled binding package is alive.
+    pub access_state: AccessState,
+    /// Submission strategy being evaluated.
+    pub strategy: WgpuSubmissionStrategy,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuCommandSubmissionReadinessReport {
+    /// Creates a readiness report while preserving the no-CPU-fallback
+    /// contract.
+    #[allow(clippy::too_many_arguments)]
+    pub const fn new(
+        readiness: WgpuCommandSubmissionReadiness,
+        backend: BackendKind,
+        sampled_binding_ready: bool,
+        render_pipeline_ready: bool,
+        render_pass_encoding_ready: bool,
+        output_view_provided: bool,
+        queue_provided: bool,
+        sync_state: CrossApiSyncState,
+        access_state: AccessState,
+        strategy: WgpuSubmissionStrategy,
+    ) -> Self {
+        Self {
+            readiness,
+            backend,
+            sampled_binding_ready,
+            render_pipeline_ready,
+            render_pass_encoding_ready,
+            output_view_provided,
+            queue_provided,
+            sync_state,
+            access_state,
+            strategy,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
 /// Filter mode used by backend-private wgpu sampler plans.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -936,6 +1045,40 @@ impl WgpuRenderPassEncodingOutcome {
             sampled_binding_group_index,
             sync_state: CrossApiSyncState::Clean,
             access_state_during_encoding: AccessState::WgpuReading,
+            supports_cpu_fallback: false,
+        }
+    }
+}
+
+/// Result of backend-private wgpu command submission and completion wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WgpuCommandSubmissionOutcome {
+    /// Submission strategy used by the backend.
+    pub strategy: WgpuSubmissionStrategy,
+    /// Whether a command buffer was submitted.
+    pub submitted: bool,
+    /// Whether completion was proven before returning.
+    pub waited_for_completion: bool,
+    /// Cross-API synchronization state before submission began.
+    pub previous_sync_state: CrossApiSyncState,
+    /// Cross-API synchronization state after completion proof.
+    pub next_sync_state: CrossApiSyncState,
+    /// CPU-side access state while submitting and waiting.
+    pub access_state_during_submission: AccessState,
+    /// Always false. CPU fallback is outside the crate contract.
+    pub supports_cpu_fallback: bool,
+}
+
+impl WgpuCommandSubmissionOutcome {
+    /// Successful Phase 21 blocking submission outcome.
+    pub const fn blocking_device_poll_success(previous_sync_state: CrossApiSyncState) -> Self {
+        Self {
+            strategy: WgpuSubmissionStrategy::BlockingDevicePoll,
+            submitted: true,
+            waited_for_completion: true,
+            previous_sync_state,
+            next_sync_state: CrossApiSyncState::Clean,
+            access_state_during_submission: AccessState::WgpuReading,
             supports_cpu_fallback: false,
         }
     }
@@ -1534,6 +1677,29 @@ pub enum TextureTimeError {
         operation: &'static str,
         reason: &'static str,
     },
+    /// Backend-private wgpu command submission cannot proceed.
+    WgpuCommandSubmissionUnavailable {
+        backend: BackendKind,
+        reason: &'static str,
+    },
+    /// Backend-private wgpu submission configuration is invalid.
+    InvalidWgpuSubmissionConfig { reason: &'static str },
+    /// Backend-private wgpu command submission failed.
+    WgpuCommandSubmissionFailed {
+        backend: BackendKind,
+        operation: &'static str,
+        reason: &'static str,
+    },
+    /// Backend-private wgpu command submission completion wait timed out.
+    WgpuCommandSubmissionTimedOut {
+        backend: BackendKind,
+        timeout_ns: u64,
+    },
+    /// Backend-private wgpu command completion could not be proven.
+    WgpuCommandCompletionFailed {
+        backend: BackendKind,
+        reason: &'static str,
+    },
     /// A backend-native resource has not been initialized for wgpu observation.
     UninitializedResource {
         backend: BackendKind,
@@ -1846,6 +2012,40 @@ impl fmt::Display for TextureTimeError {
                     "wgpu render pass encoding failed for {operation} on backend {backend:?}: {reason}"
                 )
             }
+            Self::WgpuCommandSubmissionUnavailable { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu command submission unavailable for backend {backend:?}: {reason}"
+                )
+            }
+            Self::InvalidWgpuSubmissionConfig { reason } => {
+                write!(f, "invalid wgpu submission config: {reason}")
+            }
+            Self::WgpuCommandSubmissionFailed {
+                backend,
+                operation,
+                reason,
+            } => {
+                write!(
+                    f,
+                    "wgpu command submission failed for {operation} on backend {backend:?}: {reason}"
+                )
+            }
+            Self::WgpuCommandSubmissionTimedOut {
+                backend,
+                timeout_ns,
+            } => {
+                write!(
+                    f,
+                    "wgpu command submission timed out on backend {backend:?} after {timeout_ns} ns"
+                )
+            }
+            Self::WgpuCommandCompletionFailed { backend, reason } => {
+                write!(
+                    f,
+                    "wgpu command completion failed for backend {backend:?}: {reason}"
+                )
+            }
             Self::UninitializedResource { backend, resource } => {
                 write!(
                     f,
@@ -2054,6 +2254,60 @@ mod tests {
     }
 
     #[test]
+    fn submission_strategy_and_wait_config_are_explicit() {
+        assert_eq!(
+            WgpuSubmissionStrategy::BlockingDevicePoll,
+            WgpuSubmissionStrategy::BlockingDevicePoll
+        );
+        assert_eq!(
+            WgpuSubmissionStrategy::NotPlanned,
+            WgpuSubmissionStrategy::NotPlanned
+        );
+        assert!(WgpuSubmissionWaitConfig::default().timeout_ns > 0);
+        WgpuSubmissionWaitConfig::default().validate().unwrap();
+    }
+
+    #[test]
+    fn submission_wait_config_rejects_zero_timeout() {
+        let error = WgpuSubmissionWaitConfig { timeout_ns: 0 }
+            .validate()
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            TextureTimeError::InvalidWgpuSubmissionConfig { reason }
+                if reason.contains("greater than zero")
+        ));
+    }
+
+    #[test]
+    fn command_submission_readiness_report_does_not_enable_cpu_fallback() {
+        let report = WgpuCommandSubmissionReadinessReport::new(
+            WgpuCommandSubmissionReadiness::Ready,
+            BackendKind::Metal,
+            true,
+            true,
+            true,
+            true,
+            true,
+            CrossApiSyncState::Clean,
+            AccessState::WgpuReading,
+            WgpuSubmissionStrategy::BlockingDevicePoll,
+        );
+
+        assert_eq!(report.readiness, WgpuCommandSubmissionReadiness::Ready);
+        assert!(report.sampled_binding_ready);
+        assert!(report.render_pipeline_ready);
+        assert!(report.render_pass_encoding_ready);
+        assert!(report.output_view_provided);
+        assert!(report.queue_provided);
+        assert_eq!(report.sync_state, CrossApiSyncState::Clean);
+        assert_eq!(report.access_state, AccessState::WgpuReading);
+        assert_eq!(report.strategy, WgpuSubmissionStrategy::BlockingDevicePoll);
+        assert!(!report.supports_cpu_fallback);
+    }
+
+    #[test]
     fn render_output_policy_defaults_are_load_and_store_semantics() {
         assert_eq!(
             WgpuRenderOutputLoadPolicy::Load,
@@ -2107,6 +2361,23 @@ mod tests {
         assert_eq!(outcome.sync_state, CrossApiSyncState::Clean);
         assert_eq!(
             outcome.access_state_during_encoding,
+            AccessState::WgpuReading
+        );
+        assert!(!outcome.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn command_submission_outcome_blocks_until_completion_without_cpu_fallback() {
+        let outcome =
+            WgpuCommandSubmissionOutcome::blocking_device_poll_success(CrossApiSyncState::Clean);
+
+        assert_eq!(outcome.strategy, WgpuSubmissionStrategy::BlockingDevicePoll);
+        assert!(outcome.submitted);
+        assert!(outcome.waited_for_completion);
+        assert_eq!(outcome.previous_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(outcome.next_sync_state, CrossApiSyncState::Clean);
+        assert_eq!(
+            outcome.access_state_during_submission,
             AccessState::WgpuReading
         );
         assert!(!outcome.supports_cpu_fallback);
@@ -2774,6 +3045,37 @@ mod tests {
         assert!(invalid_state.to_string().contains("wgpu render pass"));
         assert!(unsupported.to_string().contains("render output policy"));
         assert!(failed.to_string().contains("draw fullscreen triangle"));
+    }
+
+    #[test]
+    fn command_submission_errors_display_backend_neutral_context() {
+        let unavailable = TextureTimeError::WgpuCommandSubmissionUnavailable {
+            backend: BackendKind::Metal,
+            reason: "render pass encoding is not ready",
+        };
+        let invalid = TextureTimeError::InvalidWgpuSubmissionConfig {
+            reason: "timeout must be greater than zero",
+        };
+        let failed = TextureTimeError::WgpuCommandSubmissionFailed {
+            backend: BackendKind::Metal,
+            operation: "queue submit",
+            reason: "submission failed",
+        };
+        let timed_out = TextureTimeError::WgpuCommandSubmissionTimedOut {
+            backend: BackendKind::Metal,
+            timeout_ns: 42,
+        };
+        let completion = TextureTimeError::WgpuCommandCompletionFailed {
+            backend: BackendKind::Metal,
+            reason: "device poll failed",
+        };
+
+        assert!(unavailable.to_string().contains("command submission"));
+        assert!(unavailable.to_string().contains("render pass encoding"));
+        assert!(invalid.to_string().contains("submission config"));
+        assert!(failed.to_string().contains("queue submit"));
+        assert!(timed_out.to_string().contains("42"));
+        assert!(completion.to_string().contains("device poll failed"));
     }
 
     #[test]
