@@ -284,3 +284,19 @@ keep those leases alive.
 
 This is still backend-private plumbing. It does not render a frame, acquire or
 present a surface, or expose any wgpu, GL, Metal, or IOSurface handles publicly.
+
+## Phase 26 Experimental macOS Apple Public Facade
+
+Phase 26 exposes a narrow experimental macOS-only facade over the private Apple
+path.
+
+The public type owns the private Apple GL target and an AccessTracker. It
+constructs the private resource chain through the Phase 24/25 construction
+pipeline and presents frames through the Phase 23 private surface frame helper.
+
+It does not expose IOSurface, MTLTexture, GL object ids, wgpu textures, texture
+views, bind groups, or render pipelines. The caller still owns and configures
+the wgpu Surface, owns the Queue, and binds the intended GL source to
+GL_READ_FRAMEBUFFER before calling the frame method.
+
+This is not the final cross-platform SharedTextureBuilder API.

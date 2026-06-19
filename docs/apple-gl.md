@@ -238,3 +238,10 @@ caller-bound during later frame execution.
 
 The lower-level macOS GL target creation helper remains the only place that
 binds the IOSurface-backed storage to the private GL texture/FBO.
+
+## Experimental public boundary
+
+Phase 26 does not change GL object ownership or source framebuffer handling.
+The experimental macOS public method still uses the caller-bound
+GL_READ_FRAMEBUFFER as the producer source and does not accept arbitrary source
+framebuffer ids or texture ids.

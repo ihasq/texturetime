@@ -15,6 +15,9 @@ pub use texturetime_wgpu29 as wgpu29;
 #[cfg(feature = "gleam")]
 pub use texturetime_gleam as gleam;
 
+#[cfg(all(target_os = "macos", feature = "experimental-macos-apple"))]
+pub use texturetime_wgpu29::MacosAppleSharedTexture;
+
 /// Builder for a texturetime-owned shared target.
 #[derive(Debug, Clone)]
 pub struct SharedTextureBuilder {
@@ -98,5 +101,31 @@ mod tests {
         let capabilities = capabilities_for_backend(BackendKind::Metal);
 
         assert!(!capabilities.supports_cpu_fallback);
+    }
+
+    #[test]
+    fn experimental_macos_apple_feature_is_feature_gated() {
+        let manifest = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"),
+        )
+        .unwrap();
+
+        assert!(manifest.contains("default = []"));
+        assert!(manifest.contains("experimental-macos-apple = ["));
+        assert!(manifest.contains("\"texturetime-wgpu29/experimental-macos-apple\""));
+        assert!(manifest.contains("\"wgpu29\""));
+        assert!(manifest.contains("\"gleam\""));
+    }
+
+    #[test]
+    fn experimental_macos_apple_reexport_is_feature_and_target_gated() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs"),
+        )
+        .unwrap();
+
+        assert!(source.contains(
+            "#[cfg(all(target_os = \"macos\", feature = \"experimental-macos-apple\"))]\npub use texturetime_wgpu29::MacosAppleSharedTexture;"
+        ));
     }
 }

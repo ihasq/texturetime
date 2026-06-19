@@ -5262,6 +5262,7 @@ mod tests {
         let manifest = std::fs::read_to_string(manifest_path).unwrap();
 
         assert!(manifest.contains("apple-gl-gleam = [\"dep:gleam\", \"dep:texturetime-gleam\"]"));
+        assert!(manifest.contains("experimental-macos-apple = [\"apple-gl-gleam\"]"));
         assert!(manifest.contains("gleam = { version = \"0.15\", optional = true }"));
         assert!(manifest.contains("texturetime-gleam"));
         assert!(manifest.contains("optional = true"));
@@ -5605,8 +5606,10 @@ mod tests {
                 "GlFramebufferId".to_owned(),
                 "AppleGlTextureName".to_owned(),
                 "AppleGlFramebufferName".to_owned(),
-                "AppleGlWriteTargetAllocation".to_owned(),
                 "pub struct GlWriteTarget".to_owned(),
+                ["pub use ", "AppleGlWriteTargetAllocation"].concat(),
+                ["pub fn ", "AppleGlWriteTargetAllocation"].concat(),
+                ["pub target:", " AppleGlWriteTargetAllocation"].concat(),
                 "gl_texture_id".to_owned(),
                 "framebuffer_id".to_owned(),
                 "IOSurfaceRef".to_owned(),
@@ -5622,8 +5625,6 @@ mod tests {
                 ["wgpu", "::RenderPipeline"].concat(),
                 ["wgpu", "::CommandEncoder"].concat(),
                 ["wgpu", "::CommandBuffer"].concat(),
-                ["wgpu", "::Queue"].concat(),
-                ["wgpu", "::Surface"].concat(),
                 ["wgpu", "::SurfaceTexture"].concat(),
                 ["wgpu", "::SubmissionIndex"].concat(),
                 ["wgpu", "::RenderPass"].concat(),
@@ -5634,6 +5635,7 @@ mod tests {
                 ["pub fn ", "command_encoder"].concat(),
                 ["pub fn ", "command_buffer"].concat(),
                 ["pub fn ", "queue"].concat(),
+                ["pub fn ", "surface"].concat(),
                 ["pub fn ", "submission"].concat(),
                 ["pub fn ", "render_pass"].concat(),
                 ["pub fn ", "pipeline_layout"].concat(),

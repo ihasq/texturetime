@@ -109,6 +109,11 @@ private GL target own the backing wgpu/Metal/IOSurface chain, so the
 construction pipeline can return an owning private target without unsafe
 lifetime extension.
 
+Phase 26 adds an experimental macOS-only public facade over the private Apple
+path. It does not change construction, frame execution, or surface ownership:
+the caller still owns and configures the Surface and owns the Queue. The
+generic cross-platform SharedTextureBuilder API remains future work.
+
 Construction step state:
 
 1. Private Apple resource construction pipeline - implemented internally
@@ -118,11 +123,12 @@ Construction step state:
    1.4 Initialize GPU resource contents - implemented internally via Metal render pass clear
    1.5 Create wgpu-hal Metal texture wrapper - implemented internally
    1.6 Wrap with wgpu::Texture - implemented internally
-   1.7 Create macOS GL write target - implemented internally
+1.7 Create macOS GL write target - implemented internally
 2. Private Apple frame orchestration - implemented internally
 3. Private surface acquisition and present - implemented internally
-4. Tao / window integration - future
-5. Public SharedTexture API - future
+4. Experimental macOS Apple public facade - implemented narrowly
+5. Tao / window integration - future
+6. Public SharedTexture API - future
 
 On Apple hosts, the ignored allocation smoke test can be run manually:
 

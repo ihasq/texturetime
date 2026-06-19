@@ -282,3 +282,12 @@ No self-referential owner/borrower aggregate is allowed.
 During target drop, GL framebuffer and texture objects are deleted while the
 backing IOSurface/Metal/wgpu chain is still alive. The backing resources then
 drop normally through ordinary Rust ownership.
+
+## experimental public API invariant
+
+The experimental macOS public API may expose only opaque safe Rust objects.
+It must not expose raw GL, Apple, or wgpu resource handles.
+
+The frame method assumes the GL producer has already bound the intended source
+to GL_READ_FRAMEBUFFER. texturetime does not import or own the source
+framebuffer.

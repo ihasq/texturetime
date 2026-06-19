@@ -140,6 +140,83 @@ impl From<backend::NativeConstructionPlan> for NativeConstructionPlanDescription
     }
 }
 
+/// Experimental macOS-only Apple shared texture facade.
+///
+/// This is not the final cross-platform `SharedTexture` API. It owns the
+/// backend-private Apple resource chain and only exposes a narrow frame method
+/// that presents the caller-bound current `GL_READ_FRAMEBUFFER` into a
+/// caller-provided, already-configured wgpu surface.
+#[cfg(all(target_os = "macos", feature = "experimental-macos-apple"))]
+pub struct MacosAppleSharedTexture<'gl> {
+    target: backend::apple_gl::AppleGlWriteTargetAllocation<'gl>,
+    tracker: AccessTracker,
+    _not_send_sync: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(all(target_os = "macos", feature = "experimental-macos-apple"))]
+impl std::fmt::Debug for MacosAppleSharedTexture<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MacosAppleSharedTexture")
+            .field("target", &self.target)
+            .field("access_state", &self.tracker.state())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "experimental-macos-apple"))]
+impl<'gl> MacosAppleSharedTexture<'gl> {
+    /// Constructs the experimental macOS Apple resource chain.
+    ///
+    /// The constructor validates and plans the descriptor, then delegates to
+    /// the private Apple construction pipeline. It does not accept raw GL,
+    /// IOSurface, Metal, or wgpu resource handles.
+    pub fn new(
+        adapter: &crate::Wgpu29Adapter<'_>,
+        descriptor: SharedTextureDescriptor,
+        gl: &'gl texturetime_gleam::GleamGlContext<'gl>,
+        config: texturetime_core::ResourceConstructionConfig,
+    ) -> Result<Self, TextureTimeError> {
+        descriptor.validate()?;
+        let build_plan = adapter.plan_shared_texture(&descriptor, PlatformKind::MacOS)?;
+        let (target, _construction_outcome) =
+            backend::apple_gl::construct_private_macos_apple_gl_wgpu_target(
+                adapter,
+                &build_plan,
+                gl,
+                config,
+            )?;
+
+        Ok(Self {
+            target,
+            tracker: AccessTracker::new(),
+            _not_send_sync: std::marker::PhantomData,
+        })
+    }
+
+    /// Presents the caller-bound current `GL_READ_FRAMEBUFFER` into a surface.
+    ///
+    /// The caller owns and configures `surface`, owns `queue`, and must bind the
+    /// intended GL producer source to `GL_READ_FRAMEBUFFER` before calling this
+    /// method. This method does not create or configure a surface and does not
+    /// expose the acquired `SurfaceTexture`.
+    pub fn present_current_gl_read_framebuffer(
+        &mut self,
+        adapter: &crate::Wgpu29Adapter<'_>,
+        surface: &wgpu::Surface<'_>,
+        queue: &wgpu::Queue,
+        config: texturetime_core::SurfaceFrameConfig,
+    ) -> Result<texturetime_core::SurfaceFrameOutcome, TextureTimeError> {
+        backend::apple_gl::run_private_macos_apple_surface_frame(
+            adapter,
+            surface,
+            queue,
+            &mut self.target,
+            &self.tracker,
+            config,
+        )
+    }
+}
+
 impl<'a> Wgpu29Adapter<'a> {
     /// Creates an adapter boundary from a wgpu 29 device.
     ///
@@ -802,5 +879,105 @@ mod tests {
                 actual: BackendKind::Metal
             }
         ));
+    }
+
+    fn crate_source(relative: &str) -> String {
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative))
+            .unwrap()
+    }
+
+    #[test]
+    fn experimental_macos_apple_feature_is_not_default() {
+        let manifest = crate_source("Cargo.toml");
+
+        assert!(manifest.contains("default = []"));
+        assert!(manifest.contains("experimental-macos-apple = [\"apple-gl-gleam\"]"));
+    }
+
+    #[test]
+    fn macos_apple_shared_texture_is_experimental_macos_only() {
+        let source = crate_source("src/lib.rs");
+
+        assert!(source.contains(
+            "#[cfg(all(target_os = \"macos\", feature = \"experimental-macos-apple\"))]\npub struct MacosAppleSharedTexture<'gl>"
+        ));
+        assert!(source.contains("target: backend::apple_gl::AppleGlWriteTargetAllocation<'gl>"));
+        assert!(source.contains("tracker: AccessTracker"));
+        assert!(source.contains("_not_send_sync: std::marker::PhantomData<std::rc::Rc<()>>"));
+        assert!(!source.contains(&["pub ", "target:"].concat()));
+        assert!(!source.contains(&["pub ", "tracker:"].concat()));
+    }
+
+    #[test]
+    fn experimental_constructor_uses_private_construction_pipeline() {
+        let source = crate_source("src/lib.rs");
+        let constructor_start = source
+            .find("pub fn new(")
+            .expect("experimental constructor must exist");
+        let constructor_end = source[constructor_start..]
+            .find("\n    }\n\n    /// Presents")
+            .map(|offset| constructor_start + offset)
+            .expect("experimental constructor end marker must exist");
+        let constructor = &source[constructor_start..constructor_end];
+
+        assert!(constructor.contains("descriptor.validate()?"));
+        assert!(
+            constructor.contains("adapter.plan_shared_texture(&descriptor, PlatformKind::MacOS)?")
+        );
+        assert!(constructor.contains("construct_private_macos_apple_gl_wgpu_target"));
+        assert!(!constructor.contains("allocate_iosurface_for_plan"));
+        assert!(!constructor.contains("create_metal_texture_for_iosurface"));
+        assert!(!constructor.contains("create_macos_cgl_write_target_with_gleam"));
+    }
+
+    #[test]
+    fn experimental_frame_method_uses_private_surface_helper() {
+        let source = crate_source("src/lib.rs");
+        let method_start = source
+            .find("pub fn present_current_gl_read_framebuffer")
+            .expect("experimental frame method must exist");
+        let method_end = source[method_start..]
+            .find("\n    }\n}\n\nimpl<'a> Wgpu29Adapter")
+            .map(|offset| method_start + offset)
+            .expect("experimental frame method end marker must exist");
+        let method = &source[method_start..method_end];
+
+        assert!(method.contains("surface: &wgpu::Surface<'_>"));
+        assert!(method.contains("queue: &wgpu::Queue"));
+        assert!(method.contains("run_private_macos_apple_surface_frame"));
+        assert!(!method.contains(&["get_current", "_texture"].concat()));
+        assert!(!method.contains(&[".", "present("].concat()));
+        assert!(!method.contains(&[".", "configure("].concat()));
+    }
+
+    #[test]
+    fn experimental_public_api_exposes_no_backend_resource_accessors() {
+        let source = crate_source("src/lib.rs");
+        let forbidden = [
+            ["from_gl", "_texture"].concat(),
+            ["import_gl", "_texture"].concat(),
+            ["gl", "_texture_id"].concat(),
+            ["gl", "_frame", "buffer_id"].concat(),
+            ["iosurface", "_id"].concat(),
+            ["raw", "_iosurface"].concat(),
+            ["raw", "_mtl_texture"].concat(),
+            ["pub fn ", "wgpu", "_texture"].concat(),
+            ["pub fn ", "texture_view"].concat(),
+            ["pub fn ", "bind_group"].concat(),
+            ["pub fn ", "render_pipeline"].concat(),
+            ["wgpu", "::TextureView"].concat(),
+            ["wgpu", "::BindGroup"].concat(),
+            ["wgpu", "::RenderPipeline"].concat(),
+            ["IOSurface", "Ref"].concat(),
+            ["IOSurface", "ID"].concat(),
+            ["MTL", "Texture"].concat(),
+            ["MTL", "Device"].concat(),
+            ["CGL", "ContextObj"].concat(),
+            ["GL", "uint"].concat(),
+        ];
+
+        for forbidden in forbidden {
+            assert!(!source.contains(&forbidden));
+        }
     }
 }

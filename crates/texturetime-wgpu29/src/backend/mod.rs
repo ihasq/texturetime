@@ -1,6 +1,6 @@
 //! Private backend construction boundaries.
 
-mod apple_gl;
+pub(crate) mod apple_gl;
 mod dx12;
 mod metal;
 mod vulkan;

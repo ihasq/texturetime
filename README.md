@@ -61,11 +61,40 @@ Apple wgpu wrapping preflight is documented in
 [docs/apple-wgpu-wrap.md](docs/apple-wgpu-wrap.md).
 Apple GL write target planning and private macOS target creation are documented in
 [docs/apple-gl.md](docs/apple-gl.md).
+Current public API status is documented in
+[docs/public-api.md](docs/public-api.md).
 The macOS Apple path currently has private internal construction and
 frame/present plumbing, but the public `SharedTexture` API is still not
 implemented; this is not public API yet.
 The private macOS Apple construction path now has a sound internal ownership
 model, but the public `SharedTexture` API is still not implemented.
+
+## Experimental macOS Apple Facade
+
+The `experimental-macos-apple` feature exposes a narrow macOS-only façade over
+the private Apple path. This is experimental macOS-only API. It is not the final
+cross-platform `SharedTextureBuilder` API.
+
+```rust
+let mut shared = MacosAppleSharedTexture::new(
+    &wgpu_adapter,
+    descriptor,
+    &gleam_context,
+    ResourceConstructionConfig::default(),
+)?;
+
+// Caller has bound the desired GL source to GL_READ_FRAMEBUFFER.
+shared.present_current_gl_read_framebuffer(
+    &wgpu_adapter,
+    &surface,
+    &queue,
+    surface_frame_config,
+)?;
+```
+
+The caller owns and configures the wgpu `Surface`, owns the `Queue`, and binds
+the GL source framebuffer before presenting. The API does not expose GL object
+ids, IOSurface, MTLTexture, or wgpu texture handles.
 Phase 3 defines the boundaries and probes needed before backend-specific
 resource sharing can be implemented.
 

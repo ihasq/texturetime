@@ -129,6 +129,12 @@ Backend-private resource aggregates must use ordinary Rust ownership.
 They must not use lifetime extension or self-referential patterns to expose
 internal handles.
 
+Backend-specific experimental public APIs must remain narrower than the
+eventual cross-platform SharedTexture API.
+They may expose safe wgpu objects supplied by the caller, such as Surface and
+Queue, but must not expose raw native resource handles or imported GL object
+ids.
+
 The first planned backend recipe is documented in
 [apple-metal.md](apple-metal.md).
 Apple wgpu wrapping preflight is documented in
