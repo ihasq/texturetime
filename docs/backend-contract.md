@@ -18,6 +18,9 @@ NativeConstructionPlan is crate-private. Public callers may only inspect
 NativeConstructionPlanDescription, which is a dry-run description and not a
 resource.
 
+The first planned backend recipe is documented in
+[apple-metal.md](apple-metal.md).
+
 A construction description is not runtime capability proof. Runtime extension
 probing is a later phase.
 

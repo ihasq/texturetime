@@ -71,3 +71,12 @@ API is designed and documented.
 
 The construction description step must not allocate native resources.
 It is safe to call during capability probing and dry-run planning.
+
+## Apple backend invariants
+
+- IOSurface ownership must be explicit.
+- The IOSurface must outlive both Metal and GL wrappers.
+- Metal texture descriptor must match the IOSurface allocation.
+- The wgpu TextureDescriptor must match the Metal texture descriptor.
+- The GL write target must refer to the same IOSurface-backed storage.
+- CPU-side AccessTracker is not a replacement for GPU synchronization.

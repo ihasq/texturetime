@@ -148,6 +148,8 @@ semaphores, command buffers, native handles, GL objects, or wgpu resources.
 
 Backend implementation boundaries are described in
 [backend-contract.md](backend-contract.md).
+The Apple Metal / IOSurface recipe scaffold is described in
+[apple-metal.md](apple-metal.md).
 
 ## Phase 6 backend contract flow
 
@@ -172,3 +174,23 @@ It only describes which backend-specific construction path would be used later.
 
 A construction description is not runtime capability proof.
 Runtime extension probing is a later phase.
+
+## Phase 7 Apple Metal / IOSurface recipe flow
+
+```text
+Wgpu29BuildPlan
+  |
+  v
+AppleMetalIoSurfaceDescriptor
+  |
+  v
+AppleMetalConstructionRecipe
+  |
+  v
+NotImplemented for IOSurface allocation, Metal texture creation, GL wrapping,
+and wgpu wrapping
+```
+
+The Apple recipe is scaffolded and planned only.
+It does not allocate IOSurfaces, create MTLTextures, call GL APIs, or wrap
+textures with wgpu.

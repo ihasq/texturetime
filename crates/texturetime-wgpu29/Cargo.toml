@@ -10,3 +10,10 @@ description = "wgpu 29 adapter boundary for texturetime"
 texturetime-core = { version = "0.1.0", path = "../texturetime-core" }
 wgpu = { version = "29", default-features = false, features = ["std", "vulkan", "metal", "dx12"] }
 wgpu-hal = { version = "29", default-features = false, features = ["vulkan", "metal", "dx12"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+objc2 = { version = "0.6", default-features = false }
+objc2-foundation = { version = "0.3", default-features = false }
+objc2-core-foundation = { version = "0.3", default-features = false }
+objc2-metal = { version = "0.3", default-features = false }
+objc2-io-surface = { version = "0.3", default-features = false }
